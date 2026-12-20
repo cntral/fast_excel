@@ -72,6 +72,7 @@ typedef struct lxw_packager {
     char *output_buffer;
     const char *tmpdir;
     uint8_t use_zip64;
+    int compression_level;
 
 } lxw_packager;
 

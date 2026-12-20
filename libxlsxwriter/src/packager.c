@@ -48,6 +48,7 @@
 #include "xlsxwriter/packager.h"
 #include "xlsxwriter/hash_table.h"
 #include "xlsxwriter/utility.h"
+#include "xlsxwriter/fast_stream.h"
 
 STATIC lxw_error _add_file_to_zip(lxw_packager *self, FILE * file,
                                   const char *filename);
@@ -189,6 +190,7 @@ lxw_packager_new(const char *filename, const char *tmpdir, uint8_t use_zip64)
 
     packager->buffer_size = LXW_ZIP_BUFFER_SIZE;
     packager->use_zip64 = use_zip64;
+    packager->compression_level = Z_DEFAULT_COMPRESSION;
 
     /* Initialize the zip_fileinfo struct to Jan 1 1980 like Excel. */
     packager->zipfile_info.tmz_date.tm_sec = 0;
@@ -279,6 +281,277 @@ _write_workbook_file(lxw_packager *self)
  * Write the worksheet files.
  */
 STATIC lxw_error
+_map_zip_error(int zip_err, lxw_error default_err)
+{
+    RETURN_ON_ZIP_ERROR(zip_err, default_err);
+}
+
+STATIC lxw_error
+_write_deflated_chunk_to_zip(lxw_packager *self, const unsigned char *data,
+                             size_t len, int level, int flush_mode,
+                             uLong *out_crc)
+{
+    z_stream zs;
+    unsigned char zout[65536];
+    int zret, zip_err;
+
+    *out_crc = crc32(0L, Z_NULL, 0);
+    if (len > 0)
+        *out_crc = crc32(*out_crc, data, (uInt) len);
+
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, level, Z_DEFLATED, -MAX_WBITS, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK)
+        return LXW_ERROR_ZIP_FILE_ADD;
+
+    zs.next_in = (Bytef *) data;
+    zs.avail_in = (uInt) len;
+
+    do {
+        size_t have;
+        zs.next_out = zout;
+        zs.avail_out = (uInt) sizeof(zout);
+        zret = deflate(&zs, flush_mode);
+        if (zret == Z_STREAM_ERROR) {
+            deflateEnd(&zs);
+            return LXW_ERROR_ZIP_FILE_ADD;
+        }
+        have = sizeof(zout) - (size_t) zs.avail_out;
+        if (have > 0) {
+            zip_err = zipWriteInFileInZip(self->zipfile, zout,
+                                          (unsigned int) have);
+            if (zip_err < 0) {
+                deflateEnd(&zs);
+                return _map_zip_error(zip_err, LXW_ERROR_ZIP_FILE_ADD);
+            }
+        }
+    } while (zs.avail_out == 0);
+
+    deflateEnd(&zs);
+    return LXW_NO_ERROR;
+}
+
+STATIC lxw_error
+_read_small_file(FILE *f, char **mem_buf, size_t *mem_sz,
+                 unsigned char **out_buf, size_t *out_len)
+{
+    long sz;
+    unsigned char *buf;
+
+    if (fflush(f) != 0 || ferror(f))
+        return LXW_ERROR_READING_TMPFILE;
+
+    if (mem_buf && *mem_buf) {
+        size_t msz = mem_sz ? *mem_sz : 0;
+        buf = (unsigned char *) malloc(msz + 1);
+        if (!buf)
+            return LXW_ERROR_MEMORY_MALLOC_FAILED;
+        if (msz > 0)
+            memcpy(buf, *mem_buf, msz);
+        *out_buf = buf;
+        *out_len = msz;
+        return LXW_NO_ERROR;
+    }
+
+    if (fseek(f, 0L, SEEK_END) != 0)
+        return LXW_ERROR_READING_TMPFILE;
+    sz = ftell(f);
+    if (sz < 0)
+        return LXW_ERROR_READING_TMPFILE;
+    if (fseek(f, 0L, SEEK_SET) != 0)
+        return LXW_ERROR_READING_TMPFILE;
+
+    buf = (unsigned char *) malloc((size_t) sz + 1);
+    if (!buf)
+        return LXW_ERROR_MEMORY_MALLOC_FAILED;
+    if (sz > 0 && fread(buf, 1, (size_t) sz, f) != (size_t) sz) {
+        free(buf);
+        return LXW_ERROR_READING_TMPFILE;
+    }
+    *out_buf = buf;
+    *out_len = (size_t) sz;
+    return LXW_NO_ERROR;
+}
+
+STATIC void
+_close_worksheet_optimize_tmpfile(lxw_worksheet *worksheet)
+{
+    if (worksheet->optimize_tmpfile) {
+        fclose(worksheet->optimize_tmpfile);
+        worksheet->optimize_tmpfile = NULL;
+    }
+    free(worksheet->optimize_buffer);
+    worksheet->optimize_buffer = NULL;
+    worksheet->optimize_buffer_size = 0;
+}
+
+STATIC lxw_error
+_add_empty_fast_stream_worksheet_to_zip(lxw_packager *self,
+                                        lxw_worksheet *worksheet,
+                                        const char *sheetname)
+{
+    char *buffer = NULL;
+    size_t buffer_size = 0;
+    lxw_error err;
+
+    _close_worksheet_optimize_tmpfile(worksheet);
+
+    worksheet->file = lxw_get_filehandle(&buffer, &buffer_size, self->tmpdir);
+    if (!worksheet->file)
+        return LXW_ERROR_CREATING_TMPFILE;
+
+    lxw_worksheet_assemble_xml_empty_sheet(worksheet);
+
+    err = _add_to_zip(self, worksheet->file, &buffer, &buffer_size, sheetname);
+    fclose(worksheet->file);
+    free(buffer);
+    return err;
+}
+
+STATIC lxw_error
+_add_fast_stream_worksheet_to_zip(lxw_packager *self,
+                                  lxw_worksheet *worksheet,
+                                  const char *sheetname)
+{
+    lxw_fast_stream *fs = worksheet->fast_stream;
+    FILE *hdr_f = NULL, *ftr_f = NULL;
+    char *hdr_mem = NULL, *ftr_mem = NULL;
+    size_t hdr_mem_sz = 0, ftr_mem_sz = 0;
+    unsigned char *hdr_bytes = NULL, *ftr_bytes = NULL;
+    size_t hdr_len = 0, ftr_len = 0;
+    uLong hdr_crc = 0, ftr_crc = 0, total_crc = 0;
+    int level = fs->compression_level;
+    int16_t zip_err;
+    int zip_entry_open = 0;
+    lxw_error err = LXW_NO_ERROR;
+    unsigned char *io_buf = NULL;
+    size_t nread;
+
+    lxw_fast_stream_record_tmpfile_bytes(fs->tmpfile_bytes);
+
+    /* Assemble tiny XML header (up to <sheetData>) */
+    hdr_f = lxw_get_filehandle(&hdr_mem, &hdr_mem_sz, self->tmpdir);
+    if (!hdr_f) {
+        err = LXW_ERROR_CREATING_TMPFILE;
+        goto cleanup;
+    }
+    worksheet->file = hdr_f;
+    lxw_worksheet_assemble_xml_header(worksheet);
+    err = _read_small_file(hdr_f, &hdr_mem, &hdr_mem_sz, &hdr_bytes, &hdr_len);
+    fclose(hdr_f);
+    free(hdr_mem);
+    if (err)
+        goto cleanup;
+
+    /* Assemble tiny XML footer (</sheetData>.. </worksheet>) */
+    ftr_f = lxw_get_filehandle(&ftr_mem, &ftr_mem_sz, self->tmpdir);
+    if (!ftr_f) {
+        err = LXW_ERROR_CREATING_TMPFILE;
+        goto cleanup;
+    }
+    worksheet->file = ftr_f;
+    lxw_worksheet_assemble_xml_footer(worksheet);
+    err = _read_small_file(ftr_f, &ftr_mem, &ftr_mem_sz, &ftr_bytes, &ftr_len);
+    fclose(ftr_f);
+    free(ftr_mem);
+    if (err)
+        goto cleanup;
+
+    /* Open ZIP entry in RAW mode (zero re-compression!) */
+    zip_err = zipOpenNewFileInZip4_64(self->zipfile,
+                                      sheetname,
+                                      &self->zipfile_info,
+                                      NULL, 0, NULL, 0, NULL,
+                                      Z_DEFLATED, level, /*raw=*/1,
+                                      -MAX_WBITS, DEF_MEM_LEVEL,
+                                      Z_DEFAULT_STRATEGY, NULL, 0, 0, 0,
+                                      self->use_zip64);
+    if (zip_err != ZIP_OK) {
+        err = _map_zip_error(zip_err, LXW_ERROR_ZIP_FILE_ADD);
+        goto cleanup;
+    }
+    zip_entry_open = 1;
+
+    /* 1. Deflate XML header with Z_SYNC_FLUSH (BFINAL=0, byte-aligned) */
+    err = _write_deflated_chunk_to_zip(self, hdr_bytes, hdr_len, level,
+                                       Z_SYNC_FLUSH, &hdr_crc);
+    if (err)
+        goto cleanup;
+
+    /* 2. Stream pre-compressed optimize_tmpfile (or mem buffer) straight into ZIP */
+    if (worksheet->optimize_buffer) {
+        size_t off = 0;
+        size_t rem = worksheet->optimize_buffer_size;
+        while (rem > 0) {
+            size_t chunk = rem > 131072 ? 131072 : rem;
+            zip_err = zipWriteInFileInZip(self->zipfile,
+                                          worksheet->optimize_buffer + off,
+                                          (unsigned int) chunk);
+            if (zip_err < 0) {
+                err = _map_zip_error(zip_err, LXW_ERROR_ZIP_FILE_ADD);
+                goto cleanup;
+            }
+            off += chunk;
+            rem -= chunk;
+        }
+    }
+    else {
+        io_buf = (unsigned char *) malloc(131072);
+        if (!io_buf) {
+            err = LXW_ERROR_MEMORY_MALLOC_FAILED;
+            goto cleanup;
+        }
+        if (fseek(worksheet->optimize_tmpfile, 0L, SEEK_SET) != 0) {
+            err = LXW_ERROR_READING_TMPFILE;
+            goto cleanup;
+        }
+        while ((nread = fread(io_buf, 1, 131072, worksheet->optimize_tmpfile)) > 0) {
+            zip_err = zipWriteInFileInZip(self->zipfile, io_buf,
+                                          (unsigned int) nread);
+            if (zip_err < 0) {
+                err = _map_zip_error(zip_err, LXW_ERROR_ZIP_FILE_ADD);
+                goto cleanup;
+            }
+        }
+        if (ferror(worksheet->optimize_tmpfile)) {
+            err = LXW_ERROR_READING_TMPFILE;
+            goto cleanup;
+        }
+    }
+
+    /* 3. Deflate XML footer with Z_FINISH (BFINAL=1) */
+    err = _write_deflated_chunk_to_zip(self, ftr_bytes, ftr_len, level,
+                                       Z_FINISH, &ftr_crc);
+    if (err)
+        goto cleanup;
+
+    /* 4. Combine CRCs and close raw ZIP64 entry */
+    total_crc = crc32_combine(hdr_crc, fs->crc,
+                              (z_off_t) fs->uncompressed_len);
+    total_crc = crc32_combine(total_crc, ftr_crc, (z_off_t) ftr_len);
+
+    zip_err = zipCloseFileInZipRaw64(self->zipfile,
+                                     (ZPOS64_T) hdr_len +
+                                     (ZPOS64_T) fs->uncompressed_len +
+                                     (ZPOS64_T) ftr_len,
+                                     total_crc);
+    zip_entry_open = 0;
+    if (zip_err != ZIP_OK) {
+        err = _map_zip_error(zip_err, LXW_ERROR_ZIP_FILE_ADD);
+        goto cleanup;
+    }
+
+cleanup:
+    if (zip_entry_open)
+        zipCloseFileInZip(self->zipfile);
+    free(io_buf);
+    free(hdr_bytes);
+    free(ftr_bytes);
+    _close_worksheet_optimize_tmpfile(worksheet);
+    return err;
+}
+
+STATIC lxw_error
 _write_worksheet_files(lxw_packager *self)
 {
     lxw_workbook *workbook = self->workbook;
@@ -299,8 +572,33 @@ _write_worksheet_files(lxw_packager *self)
         lxw_snprintf(sheetname, LXW_FILENAME_LENGTH,
                      "xl/worksheets/sheet%d.xml", index++);
 
+        if (worksheet->fast_stream && worksheet->fast_stream->has_pending_row)
+            lxw_worksheet_flush_pending_fast_row(worksheet);
+
         if (worksheet->optimize_row)
             lxw_worksheet_write_single_row(worksheet);
+
+        if (worksheet->optimize && worksheet->fast_stream) {
+            lxw_fast_stream *fs = worksheet->fast_stream;
+            /* Always join background deflate worker before reading status/counters. */
+            if (lxw_fast_stream_finish_body(fs) != 0) {
+                _close_worksheet_optimize_tmpfile(worksheet);
+                return LXW_ERROR_ZIP_FILE_ADD;
+            }
+
+            if (fs->uncompressed_len > 0) {
+                err = _add_fast_stream_worksheet_to_zip(self, worksheet,
+                                                        sheetname);
+                RETURN_ON_ERROR(err);
+                continue;
+            }
+
+            /* Empty constant_memory sheet (even with defined dimensions like autofilter). */
+            err = _add_empty_fast_stream_worksheet_to_zip(self, worksheet,
+                                                          sheetname);
+            RETURN_ON_ERROR(err);
+            continue;
+        }
 
         worksheet->file = lxw_get_filehandle(&buffer, &buffer_size,
                                              self->tmpdir);
@@ -1779,7 +2077,7 @@ _add_file_to_zip(lxw_packager *self, FILE * file, const char *filename)
                                     filename,
                                     &self->zipfile_info,
                                     NULL, 0, NULL, 0, NULL,
-                                    Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0,
+                                    Z_DEFLATED, self->compression_level, 0,
                                     -MAX_WBITS, DEF_MEM_LEVEL,
                                     Z_DEFAULT_STRATEGY, NULL, 0, 0, 0,
                                     self->use_zip64);
@@ -1834,7 +2132,7 @@ _add_buffer_to_zip(lxw_packager *self, const char *buffer, size_t buffer_size,
                                     filename,
                                     &self->zipfile_info,
                                     NULL, 0, NULL, 0, NULL,
-                                    Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0,
+                                    Z_DEFLATED, self->compression_level, 0,
                                     -MAX_WBITS, DEF_MEM_LEVEL,
                                     Z_DEFAULT_STRATEGY, NULL, 0, 0, 0,
                                     self->use_zip64);

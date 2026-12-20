@@ -15,6 +15,7 @@
 #include "xlsxwriter/worksheet.h"
 #include "xlsxwriter/format.h"
 #include "xlsxwriter/utility.h"
+#include "xlsxwriter/fast_stream.h"
 
 #ifdef USE_OPENSSL_MD5
 #include <openssl/md5.h>
@@ -209,6 +210,11 @@ lxw_worksheet_new(lxw_worksheet_init_data *init_data)
         worksheet->optimize_tmpfile = tmpfile;
         GOTO_LABEL_ON_MEM_ERROR(worksheet->optimize_tmpfile, mem_error);
         worksheet->file = worksheet->optimize_tmpfile;
+        worksheet->compression_level = init_data->compression_level;
+        worksheet->fast_stream =
+            lxw_fast_stream_new(worksheet->optimize_tmpfile,
+                                init_data->compression_level);
+        GOTO_LABEL_ON_MEM_ERROR(worksheet->fast_stream, mem_error);
     }
 
     worksheet->drawing_rel_ids =
@@ -777,6 +783,30 @@ lxw_worksheet_free(lxw_worksheet *worksheet)
         free(worksheet->array);
     }
 
+    {
+        int inherited_fs = 0;
+
+        if (worksheet->fast_stream) {
+            inherited_fs = lxw_fast_stream_is_inherited(worksheet->fast_stream);
+            lxw_fast_stream_free(worksheet->fast_stream);
+            worksheet->fast_stream = NULL;
+        }
+
+        if (worksheet->optimize_tmpfile) {
+            if (inherited_fs)
+                lxw_fast_stream_discard_inherited_file(worksheet->optimize_tmpfile);
+            else
+                fclose(worksheet->optimize_tmpfile);
+            worksheet->optimize_tmpfile = NULL;
+        }
+    }
+
+    if (worksheet->optimize_buffer) {
+        free(worksheet->optimize_buffer);
+        worksheet->optimize_buffer = NULL;
+        worksheet->optimize_buffer_size = 0;
+    }
+
     if (worksheet->optimize_row)
         free(worksheet->optimize_row);
 
@@ -1058,6 +1088,8 @@ _get_row_list(struct lxw_table_rows *table, lxw_row_t row_num)
     return row;
 }
 
+STATIC lxw_error _materialize_pending_fast_row(lxw_worksheet *self);
+
 /*
  * Get or create the row object for a given row number.
  */
@@ -1071,6 +1103,24 @@ _get_row(lxw_worksheet *self, lxw_row_t row_num)
         return row;
     }
     else {
+        if (self->fast_stream && self->fast_stream->has_pending_row) {
+            if (row_num < self->fast_stream->pending_row_num) {
+                return NULL;
+            }
+            else if (row_num == self->fast_stream->pending_row_num) {
+                if (_materialize_pending_fast_row(self) != LXW_NO_ERROR)
+                    return NULL;
+                return self->optimize_row;
+            }
+            else {
+                lxw_worksheet_flush_pending_fast_row(self);
+            }
+        }
+
+        if (self->fast_stream && (int64_t) row_num <= self->fast_stream->last_row) {
+            return NULL;
+        }
+
         if (row_num < self->optimize_row->row_num) {
             return NULL;
         }
@@ -1135,6 +1185,9 @@ _insert_cell(lxw_worksheet *self, lxw_row_t row_num, lxw_col_t col_num,
                 _free_cell(self->array[col_num]);
 
             self->array[col_num] = cell;
+        }
+        else {
+            _free_cell(cell);
         }
     }
 }
@@ -1233,6 +1286,8 @@ _check_dimensions(lxw_worksheet *self,
     /* already written. */
     if (!ignore_row && !ignore_col && self->optimize) {
         if (row_num < self->optimize_row->row_num)
+            return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+        if (self->fast_stream && (int64_t) row_num <= self->fast_stream->last_row)
             return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
     }
 
@@ -4701,6 +4756,43 @@ _worksheet_write_rows(lxw_worksheet *self)
  * array is reset. That way only one row of data is kept in memory at any one
  * time. We don't write span data in the optimized case since it is optional.
  */
+STATIC int
+_fs_write_fallback_file(lxw_fast_stream *fs, FILE *tmp,
+                        char **mem_buf, size_t *mem_sz)
+{
+    char buf[4096];
+    size_t n;
+
+    if (fflush(tmp) != 0 || ferror(tmp)) {
+        lxw_fast_stream_set_io_error(fs);
+        return -1;
+    }
+
+    if (mem_buf && *mem_buf) {
+        if (*mem_sz > 0 && lxw_fast_stream_write(fs, *mem_buf, *mem_sz) != 0) {
+            lxw_fast_stream_set_io_error(fs);
+            return -1;
+        }
+        return 0;
+    }
+
+    if (fseek(tmp, 0L, SEEK_SET) != 0) {
+        lxw_fast_stream_set_io_error(fs);
+        return -1;
+    }
+    while ((n = fread(buf, 1, sizeof(buf), tmp)) > 0) {
+        if (lxw_fast_stream_write(fs, buf, n) != 0) {
+            lxw_fast_stream_set_io_error(fs);
+            return -1;
+        }
+    }
+    if (ferror(tmp)) {
+        lxw_fast_stream_set_io_error(fs);
+        return -1;
+    }
+    return 0;
+}
+
 void
 lxw_worksheet_write_single_row(lxw_worksheet *self)
 {
@@ -4711,24 +4803,129 @@ lxw_worksheet_write_single_row(lxw_worksheet *self)
     if (!(row->row_changed || row->data_changed))
         return;
 
-    /* Write the cells if the row contains data. */
-    if (!row->data_changed) {
-        /* Row data only. No cells. */
-        _write_row(self, row, NULL);
+    if (self->fast_stream) {
+        lxw_fast_stream *fs = self->fast_stream;
+        if ((int64_t) row->row_num > fs->last_row)
+            fs->last_row = (int64_t) row->row_num;
+
+        if (!row->row_changed && row->data_changed) {
+            char row_str[16];
+            int row_len = lxw_fast_u32_to_str(row_str, row->row_num + 1);
+            lxw_fast_stream_row_open(fs, row_str, row_len);
+
+            for (col = self->dim_colmin; col <= self->dim_colmax; col++) {
+                lxw_cell *cell = self->array[col];
+                if (cell) {
+                    int32_t style_index = 0;
+                    if (cell->format)
+                        style_index = lxw_format_get_xf_index(cell->format);
+                    else if (row->format)
+                        style_index = lxw_format_get_xf_index(row->format);
+                    else if (col < self->col_formats_max && self->col_formats[col])
+                        style_index = lxw_format_get_xf_index(self->col_formats[col]);
+
+                    if (cell->type == NUMBER_CELL) {
+                        lxw_fast_stream_num_cell(fs, col, row_str, row_len,
+                                                 style_index, cell->u.number);
+                    }
+                    else if (cell->type == INLINE_STRING_CELL) {
+                        const char *s = cell->u.string;
+                        lxw_fast_stream_str_cell(fs, col, row_str, row_len,
+                                                 style_index, s,
+                                                 s ? strlen(s) : 0, 1);
+                    }
+                    else if (cell->type == BLANK_CELL) {
+                        if (cell->format)
+                            lxw_fast_stream_blank_cell(fs, col, row_str,
+                                                       row_len, style_index);
+                    }
+                    else if (cell->type == BOOLEAN_CELL) {
+                        lxw_fast_stream_bool_cell(fs, col, row_str, row_len,
+                                                  style_index,
+                                                  cell->u.number != 0.0);
+                    }
+                    else {
+                        char *cbuf = NULL;
+                        size_t csz = 0;
+                        FILE *saved = self->file;
+                        FILE *cf = lxw_get_filehandle(&cbuf, &csz, self->tmpdir);
+                        if (cf) {
+                            self->file = cf;
+                            _write_cell(self, cell, row->format);
+                            (void) _fs_write_fallback_file(fs, cf, &cbuf, &csz);
+                            if (fclose(cf) != 0)
+                                lxw_fast_stream_set_io_error(fs);
+                            free(cbuf);
+                        }
+                        else {
+                            lxw_fast_stream_set_io_error(fs);
+                        }
+                        self->file = saved;
+                    }
+                    _free_cell(cell);
+                    self->array[col] = NULL;
+                }
+            }
+            lxw_fast_stream_row_close(fs);
+        }
+        else {
+            char *rbuf = NULL;
+            size_t rsz = 0;
+            FILE *saved = self->file;
+            FILE *rf = lxw_get_filehandle(&rbuf, &rsz, self->tmpdir);
+            if (rf) {
+                self->file = rf;
+                if (!row->data_changed) {
+                    _write_row(self, row, NULL);
+                }
+                else {
+                    _write_row(self, row, NULL);
+                    for (col = self->dim_colmin; col <= self->dim_colmax; col++) {
+                        if (self->array[col]) {
+                            _write_cell(self, self->array[col], row->format);
+                            _free_cell(self->array[col]);
+                            self->array[col] = NULL;
+                        }
+                    }
+                    lxw_xml_end_tag(self->file, "row");
+                }
+                (void) _fs_write_fallback_file(fs, rf, &rbuf, &rsz);
+                if (fclose(rf) != 0)
+                    lxw_fast_stream_set_io_error(fs);
+                free(rbuf);
+            }
+            else {
+                for (col = self->dim_colmin; col <= self->dim_colmax; col++) {
+                    if (self->array[col]) {
+                        _free_cell(self->array[col]);
+                        self->array[col] = NULL;
+                    }
+                }
+                lxw_fast_stream_set_io_error(fs);
+            }
+            self->file = saved;
+        }
     }
     else {
-        /* Row and cell data. */
-        _write_row(self, row, NULL);
-
-        for (col = self->dim_colmin; col <= self->dim_colmax; col++) {
-            if (self->array[col]) {
-                _write_cell(self, self->array[col], row->format);
-                _free_cell(self->array[col]);
-                self->array[col] = NULL;
-            }
+        /* Write the cells if the row contains data. */
+        if (!row->data_changed) {
+            /* Row data only. No cells. */
+            _write_row(self, row, NULL);
         }
+        else {
+            /* Row and cell data. */
+            _write_row(self, row, NULL);
 
-        lxw_xml_end_tag(self->file, "row");
+            for (col = self->dim_colmin; col <= self->dim_colmax; col++) {
+                if (self->array[col]) {
+                    _write_cell(self, self->array[col], row->format);
+                    _free_cell(self->array[col]);
+                    self->array[col] = NULL;
+                }
+            }
+
+            lxw_xml_end_tag(self->file, "row");
+        }
     }
 
     /* Reset the row. */
@@ -7741,11 +7938,101 @@ lxw_worksheet_assemble_xml_file(lxw_worksheet *self)
     lxw_xml_end_tag(self->file, "worksheet");
 }
 
+void
+lxw_worksheet_assemble_xml_header(lxw_worksheet *self)
+{
+    _worksheet_xml_declaration(self);
+    _worksheet_write_worksheet(self);
+    _worksheet_write_sheet_pr(self);
+    _worksheet_write_dimension(self);
+    _worksheet_write_sheet_views(self);
+    _worksheet_write_sheet_format_pr(self);
+    _worksheet_write_cols(self);
+    lxw_xml_start_tag(self->file, "sheetData", NULL);
+}
+
+void
+lxw_worksheet_assemble_xml_footer(lxw_worksheet *self)
+{
+    lxw_xml_end_tag(self->file, "sheetData");
+    _worksheet_write_sheet_protection(self, &self->protection);
+    _worksheet_write_auto_filter(self);
+    _worksheet_write_merge_cells(self);
+    _worksheet_write_conditional_formats(self);
+    _worksheet_write_data_validations(self);
+    _worksheet_write_hyperlinks(self);
+    _worksheet_write_print_options(self);
+    _worksheet_write_page_margins(self);
+    _worksheet_write_page_setup(self);
+    _worksheet_write_header_footer(self);
+    _worksheet_write_row_breaks(self);
+    _worksheet_write_col_breaks(self);
+    _worksheet_write_ignored_errors(self);
+    _worksheet_write_drawings(self);
+    _worksheet_write_legacy_drawing(self);
+    _worksheet_write_legacy_drawing_hf(self);
+    _worksheet_write_picture(self);
+    _worksheet_write_table_parts(self);
+    _worksheet_write_ext_list(self);
+    lxw_xml_end_tag(self->file, "worksheet");
+}
+
+void
+lxw_worksheet_assemble_xml_empty_sheet(lxw_worksheet *self)
+{
+    _worksheet_xml_declaration(self);
+    _worksheet_write_worksheet(self);
+    _worksheet_write_sheet_pr(self);
+    _worksheet_write_dimension(self);
+    _worksheet_write_sheet_views(self);
+    _worksheet_write_sheet_format_pr(self);
+    _worksheet_write_cols(self);
+    lxw_xml_empty_tag(self->file, "sheetData", NULL);
+    _worksheet_write_sheet_protection(self, &self->protection);
+    _worksheet_write_auto_filter(self);
+    _worksheet_write_merge_cells(self);
+    _worksheet_write_conditional_formats(self);
+    _worksheet_write_data_validations(self);
+    _worksheet_write_hyperlinks(self);
+    _worksheet_write_print_options(self);
+    _worksheet_write_page_margins(self);
+    _worksheet_write_page_setup(self);
+    _worksheet_write_header_footer(self);
+    _worksheet_write_row_breaks(self);
+    _worksheet_write_col_breaks(self);
+    _worksheet_write_ignored_errors(self);
+    _worksheet_write_drawings(self);
+    _worksheet_write_legacy_drawing(self);
+    _worksheet_write_legacy_drawing_hf(self);
+    _worksheet_write_picture(self);
+    _worksheet_write_table_parts(self);
+    _worksheet_write_ext_list(self);
+    lxw_xml_end_tag(self->file, "worksheet");
+}
+
+uint32_t
+worksheet_get_hlink_count(lxw_worksheet *self)
+{
+    uint32_t count;
+    if (!self)
+        return 0;
+    count = self->hlink_count;
+    if (self->fast_stream && self->fast_stream->has_pending_row)
+        count += self->fast_stream->pending_url_count;
+    return count;
+}
+
 /*****************************************************************************
  *
  * Public functions.
  *
  ****************************************************************************/
+
+static int
+_fast_is_finite(double x)
+{
+    return (x == x) && ((x - x) == 0.0);
+}
 
 /*
  * Write a number to a cell in Excel.
@@ -7758,6 +8045,9 @@ worksheet_write_number(lxw_worksheet *self,
     lxw_cell *cell;
     lxw_error err;
 
+    if (!_fast_is_finite(value))
+        return LXW_ERROR_PARAMETER_VALIDATION;
+
     err = _check_dimensions(self, row_num, col_num, LXW_FALSE, LXW_FALSE);
     if (err)
         return err;
@@ -7767,6 +8057,919 @@ worksheet_write_number(lxw_worksheet *self,
     _insert_cell(self, row_num, col_num, cell);
 
     return LXW_NO_ERROR;
+}
+
+static int
+_fast_cell_emits(uint8_t t, const char *s, uint32_t slen, lxw_format *fmt)
+{
+    if (t == LXW_FAST_CELL_NUMBER)
+        return 1;
+    if (t == LXW_FAST_CELL_STRING || t == LXW_FAST_CELL_URL)
+        return (s && slen > 0) || (fmt != NULL);
+    if (t == LXW_FAST_CELL_BLANK)
+        return fmt != NULL;
+    return 0;
+}
+
+lxw_error
+worksheet_write_numbers(lxw_worksheet *self,
+                        lxw_row_t row_num,
+                        lxw_col_t first_col_num,
+                        const double *values, uint32_t count,
+                        lxw_format *format)
+{
+    uint32_t i;
+    lxw_error err;
+
+    if (!self)
+        return LXW_ERROR_PARAMETER_VALIDATION;
+    if (count == 0)
+        return LXW_NO_ERROR;
+    if (!values)
+        return LXW_ERROR_PARAMETER_VALIDATION;
+    if (row_num >= LXW_ROW_MAX ||
+        first_col_num >= LXW_COL_MAX ||
+        count > (uint32_t) (LXW_COL_MAX - first_col_num))
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    for (i = 0; i < count; i++) {
+        if (!_fast_is_finite(values[i]))
+            return LXW_ERROR_PARAMETER_VALIDATION;
+    }
+
+    err = _check_dimensions(self, row_num, first_col_num, LXW_FALSE, LXW_FALSE);
+    if (err)
+        return err;
+    err = _check_dimensions(self, row_num,
+                            (lxw_col_t) (first_col_num + count - 1),
+                            LXW_FALSE, LXW_FALSE);
+    if (err)
+        return err;
+
+    for (i = 0; i < count; i++) {
+        err = worksheet_write_number(self, row_num,
+                                     (lxw_col_t) (first_col_num + i),
+                                     values[i], format);
+        if (err)
+            return err;
+    }
+    return LXW_NO_ERROR;
+}
+
+static int32_t
+_fast_resolve_style(lxw_worksheet *self, uint16_t col, lxw_format *cell_fmt)
+{
+    if (cell_fmt)
+        return lxw_format_get_xf_index(cell_fmt);
+    if (col < self->col_formats_max && self->col_formats[col])
+        return lxw_format_get_xf_index(self->col_formats[col]);
+    return 0;
+}
+
+static int
+_fast_utf8_validate_and_len(const char *s, size_t len, size_t *out_chars)
+{
+    size_t i = 0, chars = 0;
+    while (i < len) {
+        unsigned char b0 = (unsigned char) s[i];
+        if (b0 < 0x80) {
+            i += 1;
+        }
+        else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= len)
+                return 0;
+            if (((unsigned char) s[i + 1] & 0xC0) != 0x80)
+                return 0;
+            i += 2;
+        }
+        else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            unsigned char b1, b2;
+            if (i + 2 >= len)
+                return 0;
+            b1 = (unsigned char) s[i + 1];
+            b2 = (unsigned char) s[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80)
+                return 0;
+            if (b0 == 0xE0 && b1 < 0xA0)
+                return 0;
+            if (b0 == 0xED && b1 >= 0xA0)
+                return 0;
+            if (b0 == 0xEF && b1 == 0xBF && (b2 == 0xBE || b2 == 0xBF))
+                return 0;
+            i += 3;
+        }
+        else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            unsigned char b1, b2, b3;
+            if (i + 3 >= len)
+                return 0;
+            b1 = (unsigned char) s[i + 1];
+            b2 = (unsigned char) s[i + 2];
+            b3 = (unsigned char) s[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+                return 0;
+            if (b0 == 0xF0 && b1 < 0x90)
+                return 0;
+            if (b0 == 0xF4 && b1 > 0x8F)
+                return 0;
+            i += 4;
+        }
+        else {
+            return 0;
+        }
+        chars++;
+    }
+    if (out_chars)
+        *out_chars = chars;
+    return 1;
+}
+
+static size_t
+_fast_utf8_len_n(const char *s, size_t len)
+{
+    size_t i, chars = 0;
+    for (i = 0; i < len; i++) {
+        if (((unsigned char) s[i] & 0xC0) != 0x80)
+            chars++;
+    }
+    return chars;
+}
+
+static lxw_error
+_fast_validate_cells(uint32_t count,
+                     const uint8_t *types, const double *nums,
+                     const char *const *strs, const uint32_t *str_lens)
+{
+    uint32_t i;
+    if (count == 0)
+        return LXW_NO_ERROR;
+    if (!types)
+        return LXW_ERROR_PARAMETER_VALIDATION;
+
+    for (i = 0; i < count; i++) {
+        uint8_t t = types[i];
+        if (t == LXW_FAST_CELL_NUMBER) {
+            if (!nums || !_fast_is_finite(nums[i]))
+                return LXW_ERROR_PARAMETER_VALIDATION;
+        }
+        else if (t == LXW_FAST_CELL_STRING || t == LXW_FAST_CELL_URL) {
+            const char *s = strs ? strs[i] : NULL;
+            uint32_t slen = str_lens ? str_lens[i] : (s ? (uint32_t) strlen(s) : 0);
+            if (slen > 0 && !s)
+                return LXW_ERROR_PARAMETER_VALIDATION;
+            if (s && slen > 0) {
+                size_t uchars = 0;
+                if (memchr(s, '\0', (size_t) slen) != NULL)
+                    return LXW_ERROR_PARAMETER_VALIDATION;
+                if (!_fast_utf8_validate_and_len(s, (size_t) slen, &uchars))
+                    return LXW_ERROR_PARAMETER_VALIDATION;
+                if (uchars > LXW_STR_MAX)
+                    return LXW_ERROR_MAX_STRING_LENGTH_EXCEEDED;
+            }
+        }
+        else if (t != LXW_FAST_CELL_EMPTY && t != LXW_FAST_CELL_BLANK) {
+            return LXW_ERROR_PARAMETER_VALIDATION;
+        }
+    }
+    return LXW_NO_ERROR;
+}
+
+static int
+_fast_is_hex(unsigned char c)
+{
+    return (c >= '0' && c <= '9') ||
+           (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+/*
+ * Check without allocating whether a raw URL (including any #fragment) AND
+ * its percent-escaped target (before #) both fit within max_url_length.
+ */
+static int
+_fast_url_fits_limit(const char *url, uint32_t ulen, uint16_t max_url_length)
+{
+    uint32_t i;
+    size_t escaped_len = 0;
+
+    if (!url)
+        return 0;
+    if (_fast_utf8_len_n(url, (size_t) ulen) > max_url_length)
+        return 0;
+
+    for (i = 0; i < ulen && url[i] != '#'; i++) {
+        unsigned char ch = (unsigned char) url[i];
+        if (ch == ' ' || ch == '"' || ch == '<' || ch == '>' ||
+            ch == '[' || ch == ']' || ch == '`' || ch == '^' ||
+            ch == '{' || ch == '}') {
+            escaped_len += 3;
+        }
+        else if (ch == '%') {
+            if (i + 2 >= ulen ||
+                !_fast_is_hex((unsigned char) url[i + 1]) ||
+                !_fast_is_hex((unsigned char) url[i + 2]))
+                escaped_len += 3;
+            else
+                escaped_len += 1;
+        }
+        else if ((ch & 0xC0) != 0x80) {
+            escaped_len += 1;
+        }
+
+        if (escaped_len > max_url_length)
+            return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Emit a single URL cell to fast_stream using the same #fragment splitting,
+ * URL percent-escaping, length limit, and 65,530 cap as worksheet_write_url_opt().
+ */
+static void
+_fast_emit_url_cell(lxw_worksheet *self, lxw_fast_stream *fs,
+                    lxw_row_t row_num, uint16_t col,
+                    const char *row_str, int row_len,
+                    const char *url, uint32_t ulen,
+                    lxw_format *fmt, int32_t style_index)
+{
+    char *url_copy = NULL;
+    char *url_string = NULL;
+    char *escaped_url = NULL;
+    char *hash_pos;
+    lxw_cell *link;
+
+    if (!url || ulen == 0)
+        return;
+
+    if (self->hlink_count >= LXW_MAX_NUMBER_URLS ||
+        !_fast_url_fits_limit(url, ulen, self->max_url_length)) {
+        lxw_fast_stream_str_cell(fs, col, row_str, row_len,
+                                 style_index, url, (size_t) ulen, 0);
+        return;
+    }
+
+    url_copy = (char *) malloc((size_t) ulen + 1);
+    if (!url_copy) {
+        lxw_fast_stream_set_io_error(fs);
+        return;
+    }
+    memcpy(url_copy, url, (size_t) ulen);
+    url_copy[ulen] = '\0';
+
+    hash_pos = strchr(url_copy, '#');
+    if (hash_pos) {
+        url_string = lxw_strdup(hash_pos + 1);
+        if (!url_string) {
+            free(url_copy);
+            lxw_fast_stream_set_io_error(fs);
+            return;
+        }
+        *hash_pos = '\0';
+    }
+
+    escaped_url = lxw_escape_url_characters(url_copy, LXW_FALSE);
+    free(url_copy);
+    if (!escaped_url) {
+        free(url_string);
+        lxw_fast_stream_set_io_error(fs);
+        return;
+    }
+
+    if (lxw_utf8_strlen(escaped_url) > self->max_url_length) {
+        free(escaped_url);
+        free(url_string);
+        lxw_fast_stream_str_cell(fs, col, row_str, row_len,
+                                 style_index, url, (size_t) ulen, 0);
+        return;
+    }
+
+    link = _new_hyperlink_cell(row_num, col, HYPERLINK_URL,
+                               escaped_url, url_string, NULL);
+    if (!link) {
+        free(escaped_url);
+        free(url_string);
+        lxw_fast_stream_set_io_error(fs);
+        return;
+    }
+
+    {
+        lxw_format *ufmt = fmt ? fmt : self->default_url_format;
+        int32_t ustyle = _fast_resolve_style(self, col, ufmt);
+        lxw_fast_stream_str_cell(fs, col, row_str, row_len,
+                                 ustyle, url, (size_t) ulen, 0);
+    }
+
+    _insert_hyperlink(self, row_num, col, link);
+    self->hlink_count++;
+}
+
+static void
+_fast_emit_cells(lxw_worksheet *self, lxw_fast_stream *fs,
+                 lxw_row_t row_num, const char *row_str, int row_len,
+                 uint16_t start_col, uint32_t count,
+                 const uint8_t *types, const double *nums,
+                 const char *const *strs, const uint32_t *str_lens,
+                 lxw_format *const *formats)
+{
+    uint32_t i;
+    for (i = 0; i < count; i++) {
+        uint16_t col = (uint16_t) (start_col + i);
+        lxw_format *fmt = formats ? formats[i] : NULL;
+        int32_t style_index = _fast_resolve_style(self, col, fmt);
+        uint8_t t = types[i];
+
+        if (t == LXW_FAST_CELL_NUMBER) {
+            lxw_fast_stream_num_cell(fs, col, row_str, row_len,
+                                     style_index, nums[i]);
+        }
+        else if (t == LXW_FAST_CELL_STRING) {
+            const char *s = strs ? strs[i] : NULL;
+            uint32_t slen = str_lens ? str_lens[i] : (s ? (uint32_t) strlen(s) : 0);
+            if (slen == 0) {
+                if (fmt)
+                    lxw_fast_stream_blank_cell(fs, col, row_str, row_len,
+                                               style_index);
+            }
+            else {
+                lxw_fast_stream_str_cell(fs, col, row_str, row_len,
+                                         style_index, s, (size_t) slen, 0);
+            }
+        }
+        else if (t == LXW_FAST_CELL_URL) {
+            const char *url = strs ? strs[i] : NULL;
+            uint32_t ulen = str_lens ? str_lens[i] : (url ? (uint32_t) strlen(url) : 0);
+            _fast_emit_url_cell(self, fs, row_num, col, row_str, row_len,
+                                url, ulen, fmt, style_index);
+        }
+        else if (t == LXW_FAST_CELL_BLANK) {
+            if (fmt)
+                lxw_fast_stream_blank_cell(fs, col, row_str, row_len,
+                                           style_index);
+        }
+    }
+}
+
+static lxw_error
+_fast_apply_cells_to_row(lxw_worksheet *self, lxw_row_t row_num,
+                         uint16_t start_col, uint32_t count,
+                         const uint8_t *types, const double *nums,
+                         const char *const *strs, const uint32_t *str_lens,
+                         lxw_format *const *formats)
+{
+    uint32_t i;
+    lxw_error err = LXW_NO_ERROR;
+    for (i = 0; i < count; i++) {
+        lxw_col_t col = (lxw_col_t) (start_col + i);
+        lxw_format *fmt = formats ? formats[i] : NULL;
+        uint8_t t = types[i];
+
+        if (t == LXW_FAST_CELL_NUMBER) {
+            err = worksheet_write_number(self, row_num, col, nums[i], fmt);
+        }
+        else if (t == LXW_FAST_CELL_STRING) {
+            const char *s = strs ? strs[i] : "";
+            uint32_t slen = str_lens ? str_lens[i] : (s ? (uint32_t) strlen(s) : 0);
+            if (slen == 0) {
+                err = fmt ? worksheet_write_blank(self, row_num, col, fmt)
+                          : LXW_NO_ERROR;
+            }
+            else if (str_lens) {
+                char stack_s[256];
+                char *owned = NULL;
+                char *buf = (slen < sizeof(stack_s)) ? stack_s : (owned = (char *) malloc((size_t) slen + 1));
+                if (!buf)
+                    return LXW_ERROR_MEMORY_MALLOC_FAILED;
+                memcpy(buf, s, (size_t) slen);
+                buf[slen] = '\0';
+                err = worksheet_write_string(self, row_num, col, buf, fmt);
+                free(owned);
+            }
+            else {
+                err = worksheet_write_string(self, row_num, col, s, fmt);
+            }
+        }
+        else if (t == LXW_FAST_CELL_URL) {
+            const char *url = strs ? strs[i] : "";
+            uint32_t ulen = str_lens ? str_lens[i] : (url ? (uint32_t) strlen(url) : 0);
+            if (ulen == 0) {
+                err = LXW_NO_ERROR;
+            }
+            else {
+                char stack_u[256];
+                char *owned = NULL;
+                const char *uptr = url;
+                if (str_lens) {
+                    char *buf = (ulen < sizeof(stack_u)) ? stack_u : (owned = (char *) malloc((size_t) ulen + 1));
+                    if (!buf)
+                        return LXW_ERROR_MEMORY_MALLOC_FAILED;
+                    memcpy(buf, url, (size_t) ulen);
+                    buf[ulen] = '\0';
+                    uptr = buf;
+                }
+                if (self->hlink_count >= LXW_MAX_NUMBER_URLS) {
+                    err = worksheet_write_string(self, row_num, col, uptr, fmt);
+                }
+                else {
+                    err = worksheet_write_url(self, row_num, col, uptr, fmt);
+                    if (err == LXW_ERROR_WORKSHEET_MAX_URL_LENGTH_EXCEEDED ||
+                        err == LXW_ERROR_WORKSHEET_MAX_NUMBER_URLS_EXCEEDED) {
+                        err = worksheet_write_string(self, row_num, col, uptr, fmt);
+                    }
+                }
+                free(owned);
+            }
+        }
+        else if (t == LXW_FAST_CELL_BLANK) {
+            err = fmt ? worksheet_write_blank(self, row_num, col, fmt)
+                      : LXW_NO_ERROR;
+        }
+        if (err)
+            return err;
+    }
+    return LXW_NO_ERROR;
+}
+
+void
+lxw_worksheet_flush_pending_fast_row(lxw_worksheet *self)
+{
+    lxw_fast_stream *fs;
+    lxw_row_t row_num;
+    uint32_t count, i;
+    char row_str[16];
+    int row_len;
+
+    if (!self || !self->fast_stream || !self->fast_stream->has_pending_row)
+        return;
+
+    fs = self->fast_stream;
+    row_num = fs->pending_row_num;
+    count = fs->pending_count;
+    fs->has_pending_row = 0;
+    fs->pending_url_count = 0;
+
+    fs->last_row = (int64_t) row_num;
+    self->optimize_row->row_num = row_num;
+    row_len = lxw_fast_u32_to_str(row_str, row_num + 1);
+    lxw_fast_stream_row_open(fs, row_str, row_len);
+
+    for (i = 0; i < count; i++) {
+        uint16_t col = (uint16_t) i;
+        lxw_format *fmt = (lxw_format *) fs->p_fmts[i];
+        int32_t style_index = _fast_resolve_style(self, col, fmt);
+        uint8_t t = fs->p_types[i];
+
+        if (t == LXW_FAST_CELL_NUMBER) {
+            lxw_fast_stream_num_cell(fs, col, row_str, row_len,
+                                     style_index, fs->p_nums[i]);
+        }
+        else if (t == LXW_FAST_CELL_STRING) {
+            uint32_t slen = fs->p_str_lens[i];
+            if (slen == 0) {
+                if (fmt)
+                    lxw_fast_stream_blank_cell(fs, col, row_str, row_len,
+                                               style_index);
+            }
+            else {
+                lxw_fast_stream_str_cell(fs, col, row_str, row_len,
+                                         style_index,
+                                         fs->p_str_buf + fs->p_str_offs[i],
+                                         (size_t) slen, 0);
+            }
+        }
+        else if (t == LXW_FAST_CELL_URL) {
+            uint32_t ulen = fs->p_str_lens[i];
+            _fast_emit_url_cell(self, fs, row_num, col, row_str, row_len,
+                                fs->p_str_buf + fs->p_str_offs[i],
+                                ulen, fmt, style_index);
+        }
+        else if (t == LXW_FAST_CELL_BLANK) {
+            if (fmt)
+                lxw_fast_stream_blank_cell(fs, col, row_str, row_len,
+                                           style_index);
+        }
+    }
+
+    lxw_fast_stream_row_close(fs);
+}
+
+STATIC lxw_error
+_materialize_pending_fast_row(lxw_worksheet *self)
+{
+    lxw_fast_stream *fs;
+    lxw_row_t row_num;
+    uint32_t count, i;
+    lxw_error err = LXW_NO_ERROR;
+
+    if (!self || !self->fast_stream || !self->fast_stream->has_pending_row)
+        return LXW_NO_ERROR;
+
+    fs = self->fast_stream;
+    row_num = fs->pending_row_num;
+    count = fs->pending_count;
+    fs->has_pending_row = 0;
+    fs->pending_url_count = 0;
+    self->optimize_row->row_num = row_num;
+
+    for (i = 0; i < count; i++) {
+        lxw_col_t col = (lxw_col_t) i;
+        lxw_format *fmt = (lxw_format *) fs->p_fmts[i];
+        uint8_t t = fs->p_types[i];
+
+        if (t == LXW_FAST_CELL_NUMBER) {
+            err = worksheet_write_number(self, row_num, col, fs->p_nums[i], fmt);
+        }
+        else if (t == LXW_FAST_CELL_STRING) {
+            uint32_t slen = fs->p_str_lens[i];
+            if (slen == 0) {
+                err = fmt ? worksheet_write_blank(self, row_num, col, fmt)
+                          : LXW_NO_ERROR;
+            }
+            else {
+                err = worksheet_write_string(self, row_num, col,
+                                             fs->p_str_buf + fs->p_str_offs[i],
+                                             fmt);
+            }
+        }
+        else if (t == LXW_FAST_CELL_URL) {
+            uint32_t ulen = fs->p_str_lens[i];
+            const char *url = fs->p_str_buf + fs->p_str_offs[i];
+            if (ulen == 0) {
+                err = LXW_NO_ERROR;
+            }
+            else if (self->hlink_count >= LXW_MAX_NUMBER_URLS) {
+                err = worksheet_write_string(self, row_num, col, url, fmt);
+            }
+            else {
+                err = worksheet_write_url(self, row_num, col, url, fmt);
+                if (err == LXW_ERROR_WORKSHEET_MAX_URL_LENGTH_EXCEEDED ||
+                    err == LXW_ERROR_WORKSHEET_MAX_NUMBER_URLS_EXCEEDED) {
+                    err = worksheet_write_string(self, row_num, col, url, fmt);
+                }
+            }
+        }
+        else if (t == LXW_FAST_CELL_BLANK) {
+            err = fmt ? worksheet_write_blank(self, row_num, col, fmt)
+                      : LXW_NO_ERROR;
+        }
+        if (err)
+            return err;
+    }
+    return LXW_NO_ERROR;
+}
+
+lxw_error
+worksheet_write_row_fast(lxw_worksheet *self,
+                         lxw_row_t row_num,
+                         uint32_t count,
+                         const uint8_t *types,
+                         const double *nums,
+                         const char *const *strs,
+                         const uint32_t *str_lens,
+                         lxw_format *const *formats)
+{
+    lxw_fast_stream *fs;
+    uint32_t i;
+    uint32_t first_col = count;
+    uint32_t last_col = 0;
+    uint32_t url_count = 0;
+    lxw_error err;
+
+    if (!self)
+        return LXW_ERROR_PARAMETER_VALIDATION;
+    if (row_num >= LXW_ROW_MAX || count > LXW_COL_MAX)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    if (count == 0)
+        return LXW_NO_ERROR;
+
+    err = _fast_validate_cells(count, types, nums, strs, str_lens);
+    if (err)
+        return err;
+
+    for (i = 0; i < count; i++) {
+        uint8_t t = types[i];
+        const char *s = strs ? strs[i] : NULL;
+        uint32_t slen = str_lens ? str_lens[i] : (s ? (uint32_t) strlen(s) : 0);
+        lxw_format *fmt = formats ? formats[i] : NULL;
+        if (t == LXW_FAST_CELL_URL && s && slen > 0 &&
+            _fast_url_fits_limit(s, slen, self->max_url_length))
+            url_count++;
+        if (_fast_cell_emits(t, s, slen, fmt)) {
+            if (first_col == count)
+                first_col = i;
+            last_col = i;
+        }
+    }
+
+    if (first_col == count)
+        return LXW_NO_ERROR;
+
+    if (self->optimize && self->fast_stream &&
+        (int64_t) row_num <= self->fast_stream->last_row) {
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    }
+
+    err = _check_dimensions(self, row_num, (lxw_col_t) first_col, LXW_FALSE, LXW_FALSE);
+    if (err)
+        return err;
+    err = _check_dimensions(self, row_num, (lxw_col_t) last_col, LXW_FALSE, LXW_FALSE);
+    if (err)
+        return err;
+
+    /* Non-constant-memory fallback: preserve full compatibility */
+    if (!self->optimize || !self->fast_stream) {
+        return _fast_apply_cells_to_row(self, row_num, 0, count,
+                                        types, nums, strs, str_lens, formats);
+    }
+
+    fs = self->fast_stream;
+    if (fs->has_pending_row) {
+        if (row_num < fs->pending_row_num)
+            return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+        if (row_num == fs->pending_row_num) {
+            err = _materialize_pending_fast_row(self);
+            if (err)
+                return err;
+            return _fast_apply_cells_to_row(self, row_num, 0, count,
+                                            types, nums, strs, str_lens, formats);
+        }
+        lxw_worksheet_flush_pending_fast_row(self);
+    }
+
+    if (self->optimize_row->data_changed || self->optimize_row->row_changed) {
+        if (row_num < self->optimize_row->row_num)
+            return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+        if (row_num == self->optimize_row->row_num) {
+            return _fast_apply_cells_to_row(self, row_num, 0, count,
+                                            types, nums, strs, str_lens, formats);
+        }
+        lxw_worksheet_write_single_row(self);
+    }
+    else if ((int64_t) row_num <= fs->last_row) {
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    }
+
+    if (lxw_fast_stream_has_io_error(fs))
+        return LXW_ERROR_ZIP_FILE_ADD;
+
+    if (lxw_fast_stream_stage_row(fs, row_num, count, types, nums, strs,
+                                  str_lens, (void *const *) formats,
+                                  url_count) != 0) {
+        return LXW_ERROR_MEMORY_MALLOC_FAILED;
+    }
+
+    self->optimize_row->row_num = row_num;
+    return lxw_fast_stream_has_io_error(fs) ? LXW_ERROR_ZIP_FILE_ADD : LXW_NO_ERROR;
+}
+
+lxw_error
+worksheet_write_scaled_decimal_row(lxw_worksheet *self,
+                                   lxw_row_t row_num,
+                                   uint32_t prefix_count,
+                                   const uint8_t *prefix_types,
+                                   const double *prefix_nums,
+                                   const char *const *prefix_strs,
+                                   const uint32_t *prefix_str_lens,
+                                   lxw_format *const *prefix_formats,
+                                   uint32_t block_width,
+                                   int base_sign,
+                                   uint64_t base_sig,
+                                   int base_exp,
+                                   uint32_t active_count,
+                                   const int32_t *block_offsets,
+                                   const uint64_t *factor_sigs,
+                                   const int32_t *factor_exps,
+                                   double default_val,
+                                   double scale_num,
+                                   double scale_den,
+                                   lxw_format *block_format,
+                                   uint32_t suffix_count,
+                                   const uint8_t *suffix_types,
+                                   const double *suffix_nums,
+                                   const char *const *suffix_strs,
+                                   const uint32_t *suffix_str_lens,
+                                   lxw_format *const *suffix_formats)
+{
+    uint32_t total_cols;
+    uint32_t first_col, last_col, i;
+    lxw_fast_stream *fs;
+    char row_str[16];
+    int row_len;
+    lxw_error err;
+    uint32_t c, idx;
+    double stack_vals[1024];
+    double *vals = stack_vals;
+
+    if (!self)
+        return LXW_ERROR_PARAMETER_VALIDATION;
+    if (row_num >= LXW_ROW_MAX)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    if (!self->optimize || !self->fast_stream)
+        return LXW_ERROR_FEATURE_NOT_SUPPORTED;
+
+    if (prefix_count > LXW_COL_MAX || block_width > LXW_COL_MAX ||
+        suffix_count > LXW_COL_MAX)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    if (block_width == 0 && active_count > 0)
+        return LXW_ERROR_PARAMETER_VALIDATION;
+    total_cols = prefix_count + block_width + suffix_count;
+    if (total_cols == 0)
+        return LXW_NO_ERROR;
+    if (total_cols > LXW_COL_MAX)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+
+    err = _fast_validate_cells(prefix_count, prefix_types, prefix_nums,
+                               prefix_strs, prefix_str_lens);
+    if (err)
+        return err;
+    err = _fast_validate_cells(suffix_count, suffix_types, suffix_nums,
+                               suffix_strs, suffix_str_lens);
+    if (err)
+        return err;
+
+    if (block_width > 0) {
+        if (!_fast_is_finite(default_val))
+            return LXW_ERROR_PARAMETER_VALIDATION;
+        if (active_count > 0) {
+            if (!block_offsets || !factor_sigs || !factor_exps)
+                return LXW_ERROR_PARAMETER_VALIDATION;
+            if (scale_den == 0.0 || !_fast_is_finite(scale_num) ||
+                !_fast_is_finite(scale_den))
+                return LXW_ERROR_PARAMETER_VALIDATION;
+            if (base_exp < -100000 || base_exp > 100000)
+                return LXW_ERROR_PARAMETER_VALIDATION;
+            for (idx = 0; idx < active_count; idx++) {
+                int32_t col = block_offsets[idx];
+                int32_t fexp = factor_exps[idx];
+                if (col < 0 || (uint32_t) col >= block_width ||
+                    fexp < -100000 || fexp > 100000)
+                    return LXW_ERROR_PARAMETER_VALIDATION;
+            }
+        }
+    }
+    else if (active_count > 0) {
+        return LXW_ERROR_PARAMETER_VALIDATION;
+    }
+
+    /* Compute exact first_col / last_col skipping unformatted blank and empty-string edges */
+    first_col = total_cols;
+    last_col = 0;
+    for (i = 0; i < prefix_count; i++) {
+        uint8_t t = prefix_types[i];
+        const char *s = prefix_strs ? prefix_strs[i] : NULL;
+        uint32_t slen = prefix_str_lens ? prefix_str_lens[i] : (s ? (uint32_t) strlen(s) : 0);
+        lxw_format *fmt = prefix_formats ? prefix_formats[i] : NULL;
+        if (_fast_cell_emits(t, s, slen, fmt)) {
+            if (first_col == total_cols)
+                first_col = i;
+            last_col = i;
+        }
+    }
+    if (block_width > 0) {
+        if (first_col == total_cols)
+            first_col = prefix_count;
+        last_col = prefix_count + block_width - 1;
+    }
+    for (i = 0; i < suffix_count; i++) {
+        uint8_t t = suffix_types[i];
+        const char *s = suffix_strs ? suffix_strs[i] : NULL;
+        uint32_t slen = suffix_str_lens ? suffix_str_lens[i] : (s ? (uint32_t) strlen(s) : 0);
+        lxw_format *fmt = suffix_formats ? suffix_formats[i] : NULL;
+        if (_fast_cell_emits(t, s, slen, fmt)) {
+            uint32_t abs_c = prefix_count + block_width + i;
+            if (first_col == total_cols)
+                first_col = abs_c;
+            last_col = abs_c;
+        }
+    }
+    if (first_col == total_cols)
+        return LXW_NO_ERROR;
+
+    fs = self->fast_stream;
+    if ((int64_t) row_num <= fs->last_row)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+
+    if (block_width > 1024) {
+        vals = (double *) malloc(block_width * sizeof(double));
+        if (!vals)
+            return LXW_ERROR_MEMORY_MALLOC_FAILED;
+    }
+
+    for (c = 0; c < block_width; c++)
+        vals[c] = default_val;
+
+    if (block_width > 0 && active_count > 0) {
+        for (idx = 0; idx < active_count; idx++) {
+            int32_t col = block_offsets[idx];
+            int32_t fexp = factor_exps[idx];
+            double prod, scaled;
+            if (col < 0 || (uint32_t) col >= block_width ||
+                fexp < -100000 || fexp > 100000) {
+                if (vals != stack_vals) free(vals);
+                return LXW_ERROR_PARAMETER_VALIDATION;
+            }
+            prod = lxw_fast_exact_dec128_mul(base_sign, base_sig, base_exp,
+                                             factor_sigs[idx], fexp);
+            scaled = prod * scale_num / scale_den;
+            if (!_fast_is_finite(scaled)) {
+                if (vals != stack_vals) free(vals);
+                return LXW_ERROR_PARAMETER_VALIDATION;
+            }
+            vals[col] = scaled;
+        }
+    }
+
+    err = _check_dimensions(self, row_num, (lxw_col_t) first_col, LXW_FALSE, LXW_FALSE);
+    if (err) {
+        if (vals != stack_vals) free(vals);
+        return err;
+    }
+    err = _check_dimensions(self, row_num, (lxw_col_t) last_col, LXW_FALSE, LXW_FALSE);
+    if (err) {
+        if (vals != stack_vals) free(vals);
+        return err;
+    }
+
+    if (fs->has_pending_row) {
+        if (row_num < fs->pending_row_num) {
+            if (vals != stack_vals) free(vals);
+            return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+        }
+        if (row_num == fs->pending_row_num) {
+            err = _materialize_pending_fast_row(self);
+            if (err) {
+                if (vals != stack_vals) free(vals);
+                return err;
+            }
+        }
+        else {
+            lxw_worksheet_flush_pending_fast_row(self);
+        }
+    }
+
+    if (self->optimize_row->data_changed || self->optimize_row->row_changed) {
+        if (row_num < self->optimize_row->row_num) {
+            if (vals != stack_vals) free(vals);
+            return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+        }
+        if (row_num == self->optimize_row->row_num) {
+            err = _fast_apply_cells_to_row(self, row_num, 0, prefix_count,
+                                           prefix_types, prefix_nums,
+                                           prefix_strs, prefix_str_lens,
+                                           prefix_formats);
+            for (c = 0; !err && c < block_width; c++) {
+                err = worksheet_write_number(self, row_num,
+                                             (lxw_col_t) (prefix_count + c),
+                                             vals[c], block_format);
+            }
+            if (!err) {
+                err = _fast_apply_cells_to_row(self, row_num,
+                                               (uint16_t) (prefix_count + block_width),
+                                               suffix_count, suffix_types,
+                                               suffix_nums, suffix_strs,
+                                               suffix_str_lens, suffix_formats);
+            }
+            if (vals != stack_vals) free(vals);
+            return err;
+        }
+        lxw_worksheet_write_single_row(self);
+    }
+    else if ((int64_t) row_num <= fs->last_row) {
+        if (vals != stack_vals) free(vals);
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    }
+
+    fs->last_row = (int64_t) row_num;
+    self->optimize_row->row_num = row_num;
+    row_len = lxw_fast_u32_to_str(row_str, row_num + 1);
+    lxw_fast_stream_row_open(fs, row_str, row_len);
+
+    _fast_emit_cells(self, fs, row_num, row_str, row_len, 0, prefix_count,
+                     prefix_types, prefix_nums, prefix_strs, prefix_str_lens,
+                     prefix_formats);
+
+    {
+        int32_t fixed_fmt = block_format ? lxw_format_get_xf_index(block_format) : -1;
+        for (c = 0; c < block_width; c++) {
+            uint16_t abs_col = (uint16_t) (prefix_count + c);
+            int32_t style_index = (fixed_fmt >= 0)
+                                      ? fixed_fmt
+                                      : _fast_resolve_style(self, abs_col, NULL);
+            lxw_fast_stream_num_cell(fs, abs_col, row_str, row_len,
+                                     style_index, vals[c]);
+        }
+    }
+
+    _fast_emit_cells(self, fs, row_num, row_str, row_len,
+                     (uint16_t) (prefix_count + block_width), suffix_count,
+                     suffix_types, suffix_nums, suffix_strs, suffix_str_lens,
+                     suffix_formats);
+
+    lxw_fast_stream_row_close(fs);
+
+    if (vals != stack_vals)
+        free(vals);
+
+    return lxw_fast_stream_has_io_error(fs) ? LXW_ERROR_ZIP_FILE_ADD : LXW_NO_ERROR;
 }
 
 /*
@@ -7843,6 +9046,8 @@ worksheet_write_formula_num(lxw_worksheet *self,
 
     if (!formula)
         return LXW_ERROR_NULL_PARAMETER_IGNORED;
+    if (!_fast_is_finite(result))
+        return LXW_ERROR_PARAMETER_VALIDATION;
 
     err = _check_dimensions(self, row_num, col_num, LXW_FALSE, LXW_FALSE);
     if (err)
@@ -7943,6 +9148,8 @@ _store_array_formula(lxw_worksheet *self,
 
     if (!formula)
         return LXW_ERROR_NULL_PARAMETER_IGNORED;
+    if (!_fast_is_finite(result))
+        return LXW_ERROR_PARAMETER_VALIDATION;
 
     /* Check that row and col are valid and store max and min values. */
     err = _check_dimensions(self, first_row, first_col, LXW_FALSE, LXW_FALSE);
@@ -8155,11 +9362,16 @@ worksheet_write_datetime(lxw_worksheet *self,
     double excel_date;
     lxw_error err;
 
+    if (!datetime || !_fast_is_finite(datetime->sec))
+        return LXW_ERROR_PARAMETER_VALIDATION;
+
+    excel_date = lxw_datetime_to_excel_date_epoch(datetime, LXW_EPOCH_1900);
+    if (!_fast_is_finite(excel_date))
+        return LXW_ERROR_PARAMETER_VALIDATION;
+
     err = _check_dimensions(self, row_num, col_num, LXW_FALSE, LXW_FALSE);
     if (err)
         return err;
-
-    excel_date = lxw_datetime_to_excel_date_epoch(datetime, LXW_EPOCH_1900);
 
     cell = _new_number_cell(row_num, col_num, excel_date, format);
 
@@ -8221,8 +9433,8 @@ worksheet_write_url_opt(lxw_worksheet *self,
     if (!url || !*url)
         return LXW_ERROR_NULL_PARAMETER_IGNORED;
 
-    /* Check the Excel limit of URLS per worksheet. */
-    if (self->hlink_count > LXW_MAX_NUMBER_URLS) {
+    /* Check the Excel limit of URLS per worksheet (including any staged pending row). */
+    if (worksheet_get_hlink_count(self) >= LXW_MAX_NUMBER_URLS) {
         LXW_WARN("worksheet_write_url()/_opt(): URL ignored since it exceeds "
                  "the maximum number of allowed worksheet URLs (65530).");
         return LXW_ERROR_WORKSHEET_MAX_NUMBER_URLS_EXCEEDED;
@@ -8265,10 +9477,19 @@ worksheet_write_url_opt(lxw_worksheet *self,
     }
 
     if (url) {
-        if (link_type == HYPERLINK_URL)
+        if (link_type == HYPERLINK_URL) {
+            if (lxw_utf8_strlen(url) > self->max_url_length) {
+                LXW_WARN_FORMAT2("worksheet_write_url()/_opt(): URL exceeds "
+                                 "Excel's allowable length of %d characters: %s",
+                                 self->max_url_length, url);
+                err = LXW_ERROR_WORKSHEET_MAX_URL_LENGTH_EXCEEDED;
+                goto mem_error;
+            }
             url_copy = lxw_strdup(url);
-        else
+        }
+        else {
             url_copy = lxw_strdup(url + sizeof("__ternal"));
+        }
 
         GOTO_LABEL_ON_MEM_ERROR(url_copy, mem_error);
     }
@@ -8833,6 +10054,8 @@ worksheet_set_row_opt(lxw_worksheet *self,
 
     /* Store the row properties. */
     row = _get_row(self, row_num);
+    if (!row)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
 
     row->height = height;
     row->format = format;
@@ -8959,7 +10182,6 @@ worksheet_autofilter(lxw_worksheet *self, lxw_row_t first_row,
 {
     lxw_row_t tmp_row;
     lxw_col_t tmp_col;
-    lxw_error err;
     lxw_filter_rule_obj **filter_rules;
     lxw_col_t num_filter_rules;
 
@@ -8976,9 +10198,18 @@ worksheet_autofilter(lxw_worksheet *self, lxw_row_t first_row,
     }
 
     /* Check that column number is valid and store the max value */
-    err = _check_dimensions(self, last_row, last_col, LXW_FALSE, LXW_FALSE);
-    if (err)
-        return err;
+    if (last_row >= LXW_ROW_MAX || last_col >= LXW_COL_MAX)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    if (self->optimize && last_row < self->optimize_row->row_num)
+        return LXW_ERROR_WORKSHEET_INDEX_OUT_OF_RANGE;
+    if (last_row < self->dim_rowmin)
+        self->dim_rowmin = last_row;
+    if (last_row > self->dim_rowmax)
+        self->dim_rowmax = last_row;
+    if (last_col < self->dim_colmin)
+        self->dim_colmin = last_col;
+    if (last_col > self->dim_colmax)
+        self->dim_colmax = last_col;
 
     /* Create a array to hold filter rules. */
     self->autofilter.in_use = LXW_FALSE;

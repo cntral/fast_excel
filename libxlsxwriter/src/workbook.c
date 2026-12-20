@@ -12,6 +12,7 @@
 #include "xlsxwriter/utility.h"
 #include "xlsxwriter/packager.h"
 #include "xlsxwriter/hash_table.h"
+#include "xlsxwriter/fast_stream.h"
 
 STATIC int _worksheet_name_cmp(lxw_worksheet_name *name1,
                                lxw_worksheet_name *name2);
@@ -1780,6 +1781,7 @@ workbook_new_opt(const char *filename, lxw_workbook_options *options)
     workbook = calloc(1, sizeof(lxw_workbook));
     GOTO_LABEL_ON_MEM_ERROR(workbook, mem_error);
     workbook->filename = lxw_strdup(filename);
+    workbook->compression_level = Z_DEFAULT_COMPRESSION; /* Preserve stock zlib default; override via workbook_set_compression_level */
 
     /* Add the sheets list. */
     workbook->sheets = calloc(1, sizeof(struct lxw_sheets));
@@ -1905,7 +1907,7 @@ workbook_add_worksheet(lxw_workbook *self, const char *sheetname)
     lxw_worksheet *worksheet = NULL;
     lxw_worksheet_name *worksheet_name = NULL;
     lxw_error error;
-    lxw_worksheet_init_data init_data = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    lxw_worksheet_init_data init_data = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     char *new_name = NULL;
 
     if (sheetname) {
@@ -1946,6 +1948,7 @@ workbook_add_worksheet(lxw_workbook *self, const char *sheetname)
     init_data.tmpdir = self->options.tmpdir;
     init_data.default_url_format = self->default_url_format;
     init_data.max_url_length = self->max_url_length;
+    init_data.compression_level = self->compression_level;
 
     /* Create a new worksheet object. */
     worksheet = lxw_worksheet_new(&init_data);
@@ -1989,7 +1992,7 @@ workbook_add_chartsheet(lxw_workbook *self, const char *sheetname)
     lxw_chartsheet *chartsheet = NULL;
     lxw_chartsheet_name *chartsheet_name = NULL;
     lxw_error error;
-    lxw_worksheet_init_data init_data = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    lxw_worksheet_init_data init_data = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     char *new_name = NULL;
 
     if (sheetname) {
@@ -2193,6 +2196,18 @@ workbook_close(lxw_workbook *self)
     /* Set the table ids for the worksheet tables. */
     _prepare_tables(self);
 
+    /* Reject inherited/errored fast streams before opening or truncating the output file. */
+    STAILQ_FOREACH(sheet, self->sheets, list_pointers) {
+        if (sheet->is_chartsheet)
+            continue;
+        worksheet = sheet->u.worksheet;
+        if (worksheet->fast_stream &&
+            lxw_fast_stream_has_io_error(worksheet->fast_stream)) {
+            error = LXW_ERROR_ZIP_FILE_ADD;
+            goto mem_error;
+        }
+    }
+
     /* Create a packager object to assemble sub-elements into a zip file. */
     packager = lxw_packager_new(self->filename,
                                 self->options.tmpdir,
@@ -2207,6 +2222,8 @@ workbook_close(lxw_workbook *self)
         error = LXW_ERROR_CREATING_XLSX_FILE;
         goto mem_error;
     }
+
+    packager->compression_level = self->compression_level;
 
     /* Set the workbook object in the packager. */
     packager->workbook = self;
@@ -2271,6 +2288,15 @@ mem_error:
     lxw_packager_free(packager);
     lxw_workbook_free(self);
     return error;
+}
+
+void
+workbook_set_compression_level(lxw_workbook *self, int level)
+{
+    if (!self)
+        return;
+    if (level >= -1 && level <= 9)
+        self->compression_level = level;
 }
 
 /*

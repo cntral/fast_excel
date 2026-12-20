@@ -2291,6 +2291,9 @@ typedef struct lxw_worksheet {
 
     STAILQ_ENTRY (lxw_worksheet) list_pointers;
 
+    struct lxw_fast_stream *fast_stream;
+    int compression_level;
+
 } lxw_worksheet;
 
 /*
@@ -2308,6 +2311,7 @@ typedef struct lxw_worksheet_init_data {
     const char *tmpdir;
     lxw_format *default_url_format;
     uint16_t max_url_length;
+    int compression_level;
 
 } lxw_worksheet_init_data;
 
@@ -5765,7 +5769,54 @@ lxw_error worksheet_ignore_errors(lxw_worksheet *worksheet, uint8_t type,
 lxw_worksheet *lxw_worksheet_new(lxw_worksheet_init_data *init_data);
 void lxw_worksheet_free(lxw_worksheet *worksheet);
 void lxw_worksheet_assemble_xml_file(lxw_worksheet *worksheet);
+void lxw_worksheet_assemble_xml_header(lxw_worksheet *worksheet);
+void lxw_worksheet_assemble_xml_footer(lxw_worksheet *worksheet);
+void lxw_worksheet_assemble_xml_empty_sheet(lxw_worksheet *worksheet);
+void lxw_worksheet_flush_pending_fast_row(lxw_worksheet *worksheet);
+uint32_t worksheet_get_hlink_count(lxw_worksheet *worksheet);
 void lxw_worksheet_write_single_row(lxw_worksheet *worksheet);
+
+lxw_error worksheet_write_numbers(lxw_worksheet *worksheet,
+                                  lxw_row_t row,
+                                  lxw_col_t first_col,
+                                  const double *numbers, uint32_t count,
+                                  lxw_format *format);
+
+lxw_error worksheet_write_row_fast(lxw_worksheet *worksheet,
+                                   lxw_row_t row,
+                                   uint32_t count,
+                                   const uint8_t *types,
+                                   const double *nums,
+                                   const char *const *strs,
+                                   const uint32_t *str_lens,
+                                   lxw_format *const *formats);
+
+lxw_error worksheet_write_scaled_decimal_row(lxw_worksheet *worksheet,
+                                             lxw_row_t row,
+                                             uint32_t prefix_count,
+                                             const uint8_t *prefix_types,
+                                             const double *prefix_nums,
+                                             const char *const *prefix_strs,
+                                             const uint32_t *prefix_str_lens,
+                                             lxw_format *const *prefix_formats,
+                                             uint32_t block_width,
+                                             int base_sign,
+                                             uint64_t base_sig,
+                                             int base_exp,
+                                             uint32_t active_count,
+                                             const int32_t *block_offsets,
+                                             const uint64_t *factor_sigs,
+                                             const int32_t *factor_exps,
+                                             double default_val,
+                                             double scale_num,
+                                             double scale_den,
+                                             lxw_format *block_format,
+                                             uint32_t suffix_count,
+                                             const uint8_t *suffix_types,
+                                             const double *suffix_nums,
+                                             const char *const *suffix_strs,
+                                             const uint32_t *suffix_str_lens,
+                                             lxw_format *const *suffix_formats);
 
 void lxw_worksheet_prepare_image(lxw_worksheet *worksheet,
                                  uint32_t image_ref_id, uint32_t drawing_id,

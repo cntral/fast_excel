@@ -19,11 +19,37 @@ module FastExcel
     def initialize(url)
       @url = url
     end
+
+    def to_s
+      @url.to_s
+    end
   end
 
   DEF_COL_WIDTH = 8.43
 
-  def self.open(filename = nil, constant_memory: false, default_format: nil)
+  STREAMING_WRITER_NATIVE_FUNCTIONS = %i[
+    workbook_new_opt
+    workbook_set_compression_level
+    worksheet_write_row_fast
+    worksheet_write_scaled_decimal_row
+    worksheet_get_hlink_count
+  ].freeze
+
+  def self.streaming_writer_available?
+    STREAMING_WRITER_NATIVE_FUNCTIONS.all? { |fn| Libxlsxwriter.native_function_attached?(fn) }
+  end
+
+  def self.open(filename = nil, constant_memory: false, default_format: nil, use_zip64: false, compression_level: nil)
+    if default_format && !default_format.is_a?(Hash)
+      raise "default_format argument must be a hash"
+    end
+    if !compression_level.nil? && !compression_level.is_a?(Integer)
+      raise TypeError, "no implicit conversion of #{compression_level.class} into Integer"
+    end
+    unless Libxlsxwriter.native_function_attached?(:workbook_new_opt)
+      raise FFI::NotFoundError.new("workbook_new_opt", Libxlsxwriter.ffi_libraries.map(&:name))
+    end
+
     tmp_file = false
     if filename
       if File.exist?(filename) && File.size(filename) > 0
@@ -39,17 +65,22 @@ module FastExcel
 
     opt = Libxlsxwriter::WorkbookOptions.new
     opt[:constant_memory] = constant_memory ? 1 : 0
+    opt[:use_zip64] = use_zip64 ? 1 : 0
     workbook = Libxlsxwriter.workbook_new_opt(filename, opt)
 
     result = Libxlsxwriter::Workbook.new(workbook)
-
-    if default_format
-      raise "default_format argument must be a hash" unless default_format.is_a?(Hash)
-      result.default_format.set(default_format)
-    end
-
     result.tmp_file = tmp_file
     result.filename = filename
+    result.send(:arm_finalizer!)
+
+    begin
+      Libxlsxwriter.workbook_set_compression_level(result, compression_level) unless compression_level.nil?
+      result.default_format.set(default_format) if default_format
+    rescue Exception
+      result.dispose
+      raise
+    end
+
     result
   end
 
@@ -343,13 +374,44 @@ module FastExcel
   module WorkbookExt
     include AttributeHelper
     attr_accessor :tmp_file, :is_open, :filename
+    attr_reader :close_error
+
+    def self.make_finalizer(raw_ptr, released, tmp_info)
+      proc do
+        unless released[0]
+          released[0] = true
+          Libxlsxwriter.workbook_free_raw(raw_ptr) if raw_ptr && !raw_ptr.null?
+          if tmp_info[0] && tmp_info[1] == Process.pid
+            dir = File.dirname(tmp_info[0])
+            FileUtils.remove_entry(dir) if File.exist?(dir)
+          end
+        end
+      end
+    end
 
     def initialize(struct)
       @is_open = true
+      @disposed = false
+      @close_error = nil
       @sheet_names = Set.new
       @sheets = []
+      @native_released = [false]
+      @finalizer_tmp_info = [nil, Process.pid]
+      @finalizer_armed = false
       super(struct)
     end
+
+    def arm_finalizer!
+      @finalizer_tmp_info[0] = tmp_file ? filename : nil
+      return if @finalizer_armed
+
+      @finalizer_armed = true
+      ObjectSpace.define_finalizer(
+        self,
+        WorkbookExt.make_finalizer(to_ptr, @native_released, @finalizer_tmp_info)
+      )
+    end
+    private :arm_finalizer!
 
     def add_format(options = nil)
       new_format = super()
@@ -398,20 +460,46 @@ module FastExcel
     end
 
     def close
+      return (@close_error || :no_error) unless @is_open
       @is_open = false
       @sheets.each(&:close)
-      super
+      @native_released[0] = true
+      @close_error = super
+    end
+
+    def dispose
+      return nil unless @is_open
+      @is_open = false
+      @disposed = true
+      @sheets.each(&:close)
+      unless @native_released[0]
+        @native_released[0] = true
+        Libxlsxwriter.workbook_free_raw(to_ptr) unless to_ptr.null?
+      end
+      remove_tmp_folder
+      nil
+    end
+
+    def free
+      dispose
     end
 
     def read_string
+      raise "FastExcel workbook was disposed" if @disposed
       close if @is_open
+      unless @close_error == :no_error
+        raise "FastExcel could not write #{filename}: #{Libxlsxwriter.strerror(@close_error)}"
+      end
       File.open(filename, 'rb', &:read)
     ensure
       remove_tmp_folder
     end
 
     def remove_tmp_folder
-      FileUtils.remove_entry(File.dirname(filename)) if tmp_file
+      return unless tmp_file && filename
+      return unless @finalizer_tmp_info[1] == Process.pid
+      dir = File.dirname(filename)
+      FileUtils.remove_entry(dir) if File.exist?(dir)
     end
 
     def constant_memory?
@@ -421,7 +509,13 @@ module FastExcel
   end
 
   module WorksheetExt
+    PERCENT_REGEX = /\A(\d|\.)*%\z/
+    TIME_24H_REGEX = /\A(?:[01]\d|2[0123]):(?:[012345]\d):(?:[012345]\d)\z/
+    MAX_FAST_URL_BYTES = 2079
+    MAX_WORKSHEET_URLS = 65_530
+
     attr_accessor :workbook
+    attr_reader :fast_rows_written
 
     include AttributeHelper
 
@@ -430,18 +524,503 @@ module FastExcel
       @col_formats = {}
       @last_row_number = -1
       @url_counter = 0
+      @fast_rows_written = 0
+      @text_column_flags = nil
       super(struct)
     end
 
-    def write_row(row_number, values, formats = nil)
-      values.each_with_index do |value, index|
-        format = if formats
-          formats.is_a?(Array) ? formats[index] : formats
-        end
-
-        write_value(row_number, index, value, format)
+    def text_columns=(columns)
+      if columns.nil? || columns.empty?
+        @text_column_flags = nil
+      else
+        flags = []
+        columns.each { |col| flags[col] = true if col.is_a?(Integer) && col >= 0 && col < 16_384 }
+        @text_column_flags = flags.empty? ? nil : flags
       end
     end
+
+    CELL_WRITE_HOOK_METHODS = %i[
+      write_value write_string write_number write_datetime write_boolean
+      write_url write_url_opt write_blank write_formula
+    ].freeze
+    private_constant :CELL_WRITE_HOOK_METHODS
+
+    def extend(*modules)
+      res = super
+      @cell_hooks_extended = true if modules.any? { |mod| (mod.instance_methods & CELL_WRITE_HOOK_METHODS).any? }
+      res
+    end
+
+    def singleton_method_added(name)
+      @cell_hooks_extended = true if CELL_WRITE_HOOK_METHODS.include?(name)
+      super
+    end
+
+    def write_row(row_number, values, formats = nil)
+      if workbook.constant_memory? && row_number < @last_row_number
+        raise ArgumentError, "Can not write to saved row in constant_memory mode (attempted row: #{row_number}, last saved row: #{last_row_number})"
+      end
+
+      if workbook.constant_memory? && !auto_width? && !@cell_hooks_extended && FastExcel.streaming_writer_available? && values.is_a?(Array) && !values.empty?
+        fast_res = try_write_row_fast(row_number, values, formats)
+        unless fast_res.nil?
+          if fast_res == :no_error
+            @last_row_number = row_number if row_number > @last_row_number
+            @fast_rows_written += 1
+            return values
+          end
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(fast_res)}"
+        end
+      end
+
+      if row_number < 0 || row_number >= 1_048_576
+        raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_worksheet_index_out_of_range)}"
+      end
+      if !formats.nil? && !formats.is_a?(Array) && !formats.is_a?(Libxlsxwriter::Format)
+        raise TypeError, "Invalid format: expected Libxlsxwriter::Format, Array, or nil, got #{formats.class}"
+      end
+
+      text_flags = @text_column_flags
+      orig_values = values
+      if values.is_a?(Array)
+        if values.size > 16_384
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_worksheet_index_out_of_range)}"
+        end
+        prepared = Array.new(values.size)
+        prepared_formats = formats ? Array.new(values.size) : nil
+        values.each_with_index do |v, idx|
+          if idx >= 16_384
+            raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_worksheet_index_out_of_range)}"
+          end
+          snap = snapshot_row_value(v, as_text: !!(text_flags && text_flags[idx]))
+          fmt = validate_fallback_cell!(row_number, snap, idx, formats, text_flags)
+          prepared[idx] = snap
+          prepared_formats[idx] = fmt if prepared_formats
+        end
+      else
+        prepared = []
+        prepared_formats = formats ? [] : nil
+        idx = 0
+        values.each do |*args|
+          if prepared.size >= 16_384
+            raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_worksheet_index_out_of_range)}"
+          end
+          v = args.size <= 1 ? args[0] : args
+          snap = snapshot_row_value(v, as_text: !!(text_flags && text_flags[idx]))
+          fmt = validate_fallback_cell!(row_number, snap, idx, formats, text_flags)
+          prepared << snap
+          prepared_formats << fmt if prepared_formats
+          idx += 1
+        end
+      end
+      prepared.each_with_index do |value, index|
+        format = prepared_formats ? prepared_formats[index] : nil
+
+        if text_flags && text_flags[index] && !value.nil? && !value.is_a?(FastExcel::URL)
+          err = write_string(row_number, index, value.to_s, format)
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(err)}" if err && err != :no_error && err != :error_max_string_length_exceeded
+          add_text_width(value, format, index) if auto_width? && err == :no_error
+          @last_row_number = row_number if row_number > @last_row_number
+        else
+          err = write_value(row_number, index, value, format)
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(err)}" if err && err != :no_error && err != :error_max_string_length_exceeded
+        end
+      end
+      orig_values.is_a?(Array) ? orig_values : prepared
+    end
+
+    def write_numbers(row_number, first_cell_number, numbers, format = nil)
+      if workbook.constant_memory? && row_number < @last_row_number
+        raise ArgumentError, "Can not write to saved row in constant_memory mode (attempted row: #{row_number}, last saved row: #{last_row_number})"
+      end
+      return :error_worksheet_index_out_of_range if row_number < 0 || row_number >= 1_048_576
+      return :no_error if numbers.empty?
+      if row_number < 0 || row_number >= 1_048_576 || first_cell_number < 0 || first_cell_number + numbers.size > 16_384
+        return :error_worksheet_index_out_of_range
+      end
+
+      @write_numbers_buffer = FFI::MemoryPointer.new(:double, numbers.size) if @write_numbers_buffer.nil? || @write_numbers_buffer.size < numbers.size * FFI.type_size(:double)
+      @write_numbers_buffer.put_array_of_double(0, numbers)
+
+      err = Libxlsxwriter.worksheet_write_numbers(self, row_number, first_cell_number, @write_numbers_buffer, numbers.size, format)
+      @last_row_number = row_number if err == :no_error && row_number > @last_row_number
+      err
+    end
+
+    def write_scaled_decimal_row(
+      row_number,
+      prefix_count, prefix_types, prefix_nums, prefix_strs, prefix_str_lens, prefix_formats,
+      block_width, base_sign, base_sig, base_exp,
+      active_count, block_offsets, factor_sigs, factor_exps,
+      default_val, scale_num, scale_den, block_format,
+      suffix_count, suffix_types, suffix_nums, suffix_strs, suffix_str_lens, suffix_formats
+    )
+      if workbook.constant_memory? && row_number < @last_row_number
+        raise ArgumentError, "Can not write to saved row in constant_memory mode (attempted row: #{row_number}, last saved row: #{last_row_number})"
+      end
+      return :error_worksheet_index_out_of_range if row_number < 0 || row_number >= 1_048_576
+
+      err = Libxlsxwriter.worksheet_write_scaled_decimal_row(
+        self, row_number,
+        prefix_count, prefix_types, prefix_nums, prefix_strs, prefix_str_lens, prefix_formats,
+        block_width, base_sign, base_sig, base_exp,
+        active_count, block_offsets, factor_sigs, factor_exps,
+        default_val, scale_num, scale_den, block_format,
+        suffix_count, suffix_types, suffix_nums, suffix_strs, suffix_str_lens, suffix_formats
+      )
+      if err == :no_error
+        @last_row_number = row_number if row_number > @last_row_number
+        @fast_rows_written += 1
+        c_urls = Libxlsxwriter.worksheet_get_hlink_count(self)
+        @url_counter = c_urls if c_urls > @url_counter
+      end
+      err
+    end
+
+    private
+
+    def effective_hlink_count
+      return @url_counter unless Libxlsxwriter.native_function_attached?(:worksheet_get_hlink_count)
+
+      c_count = Libxlsxwriter.worksheet_get_hlink_count(self)
+      @url_counter > c_count ? @url_counter : c_count
+    end
+
+    def validate_fallback_cell!(row_number, value, index, formats, text_flags)
+      fmt = if formats
+        if formats.is_a?(Array)
+          f = formats[index]
+          unless f.nil? || f.is_a?(Libxlsxwriter::Format)
+            raise TypeError, "Invalid format at column #{index}: expected Libxlsxwriter::Format or nil, got #{f.class}"
+          end
+          f
+        else
+          formats
+        end
+      end
+
+      return fmt if value.nil?
+
+      if text_flags && text_flags[index] && !value.is_a?(FastExcel::URL)
+        s = value.to_s
+        validate_utf8_string!(s)
+        return fmt
+      end
+
+      return fmt if value.is_a?(TrueClass) || value.is_a?(FalseClass)
+
+      if value.is_a?(Numeric)
+        unless value.to_f.finite?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_parameter_validation)}"
+        end
+      elsif value.is_a?(String)
+        validate_utf8_string!(value)
+        if value.length <= 32_767 && value.match?(PERCENT_REGEX)
+          unless (value.delete_suffix("%").to_d / 100).to_f.finite?
+            raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_parameter_validation)}"
+          end
+        end
+      elsif value.is_a?(FastExcel::URL)
+        u = value.url
+        if u.nil?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_null_parameter_ignored)}"
+        end
+        raise TypeError, "FastExcel::URL url must be a String, got #{u.class}" unless u.is_a?(String)
+        if u.empty?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_null_parameter_ignored)}"
+        end
+        validate_utf8_string!(u)
+      elsif value.is_a?(FastExcel::Formula)
+        f = value.fml
+        if f.nil?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_null_parameter_ignored)}"
+        end
+        raise TypeError, "FastExcel::Formula fml must be a String, got #{f.class}" unless f.is_a?(String)
+        if f.empty?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_null_parameter_ignored)}"
+        end
+        validate_utf8_string!(f)
+        if f.length > 32_767
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_max_string_length_exceeded)}"
+        end
+      elsif value.is_a?(SnapshottedMoney)
+        unless value.amount.finite?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_parameter_validation)}"
+        end
+      elsif defined?(Alchemist::NumericConversion) && value.is_a?(Alchemist::NumericConversion)
+        unless value.value.to_f.finite?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_parameter_validation)}"
+        end
+      elsif defined?(Money) && value.is_a?(Money)
+        unless value.to_d.to_f.finite?
+          raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_parameter_validation)}"
+        end
+      elsif (defined?(Date) && value.is_a?(Date)) || value.is_a?(Time) || (defined?(DateTime) && value.is_a?(DateTime))
+        nil
+      else
+        s = value.to_s
+        validate_utf8_string!(s)
+      end
+
+      fmt
+    end
+
+    def validate_fallback_row!(row_number, values, formats, text_flags)
+      if row_number < 0 || row_number >= 1_048_576 || values.size > 16_384
+        raise "FastExcel write_row failed on row #{row_number}: #{Libxlsxwriter.strerror(:error_worksheet_index_out_of_range)}"
+      end
+      if !formats.nil? && !formats.is_a?(Array) && !formats.is_a?(Libxlsxwriter::Format)
+        raise TypeError, "Invalid format: expected Libxlsxwriter::Format, Array, or nil, got #{formats.class}"
+      end
+      values.each_with_index { |value, index| validate_fallback_cell!(row_number, value, index, formats, text_flags) }
+    end
+
+    class SnapshottedText
+      def initialize(str)
+        @str = str
+      end
+
+      def to_s
+        @str
+      end
+    end
+    private_constant :SnapshottedText
+
+    class SnapshottedMoney
+      attr_reader :amount
+
+      def initialize(amount, money = nil)
+        @amount = amount
+        @money = money
+      end
+
+      def to_s
+        return @money.format if @money.respond_to?(:format)
+
+        @money ? @money.to_s : format("$%.2f", @amount)
+      end
+    end
+    private_constant :SnapshottedMoney
+
+    def validate_utf8_string!(str)
+      if !str.valid_encoding? || (str.encoding != Encoding::UTF_8 && !str.ascii_only?)
+        raise ArgumentError, "invalid byte sequence in UTF-8"
+      end
+      raise ArgumentError, "string contains null byte" if str.include?("\0")
+      if !str.ascii_only? && (str.include?("\uFFFE") || str.include?("\uFFFF"))
+        raise ArgumentError, "string contains invalid XML character"
+      end
+    end
+
+    def snapshot_row_value(v, as_text: false)
+      if as_text && !v.nil? && !v.is_a?(FastExcel::URL)
+        return v.frozen? ? v : v.dup if v.instance_of?(String)
+        return SnapshottedText.new(v.to_s.dup.freeze)
+      end
+
+      case v
+      when nil, true, false, Integer, Float, Symbol
+        v
+      when Numeric
+        v.to_f
+      when String
+        v.frozen? ? v : v.dup
+      when FastExcel::Formula
+        fml = v.fml
+        FastExcel::Formula.new(fml.is_a?(String) && !fml.frozen? ? fml.dup : fml)
+      when FastExcel::URL
+        url = v.url
+        copied = url.is_a?(String) && !url.frozen? ? url.dup : url
+        if v.instance_of?(FastExcel::URL)
+          FastExcel::URL.new(copied)
+        else
+          dup_url = v.dup
+          dup_url.url = copied
+          dup_url
+        end
+      when Time
+        v.frozen? ? v : v.dup
+      else
+        if (defined?(Date) && v.is_a?(Date)) ||
+           (defined?(DateTime) && v.is_a?(DateTime))
+          v
+        elsif defined?(Alchemist::NumericConversion) && v.is_a?(Alchemist::NumericConversion)
+          v.value.to_f
+        elsif defined?(Money) && v.is_a?(Money)
+          SnapshottedMoney.new(v.to_d.to_f, v)
+        else
+          SnapshottedText.new(v.to_s.dup.freeze)
+        end
+      end
+    end
+
+    def try_write_row_fast(row_number, values, formats)
+      n = values.size
+      return nil if n > 16_384 || row_number < 0 || row_number >= 1_048_576
+
+      has_fmts = false
+      single_fmt_addr = 0
+      fmts_is_array = false
+      if !formats.nil?
+        if formats.is_a?(Libxlsxwriter::Format)
+          has_fmts = true
+          single_fmt_addr = formats.to_ptr.address
+        elsif formats.is_a?(Array)
+          has_fmts = true
+          fmts_is_array = true
+        else
+          return nil
+        end
+      end
+
+      if @fr_cap.nil? || @fr_cap < n
+        @fr_cap   = n
+        @fr_types = FFI::MemoryPointer.new(:uint8, n)
+        @fr_nums  = FFI::MemoryPointer.new(:double, n)
+        @fr_strs  = FFI::MemoryPointer.new(:uint64, n)
+        @fr_slens = FFI::MemoryPointer.new(:uint32, n)
+        @fr_fmts  = FFI::MemoryPointer.new(:uint64, n)
+      end
+      if @fr_sb.nil?
+        @fr_sb_cap = 16_384
+        @fr_sb = FFI::MemoryPointer.new(:char, @fr_sb_cap)
+      end
+
+      types_ptr = @fr_types
+      nums_ptr  = @fr_nums
+      strs_ptr  = @fr_strs
+      slens_ptr = @fr_slens
+      fmts_ptr  = @fr_fmts
+      sb        = @fr_sb
+      sb_addr   = sb.address
+      sb_pos    = 0
+      text_flags = @text_column_flags
+      base_urls = effective_hlink_count
+      row_urls  = 0
+
+      i = 0
+      while i < n
+        if has_fmts
+          if fmts_is_array
+            f = formats[i]
+            if f.nil?
+              fmts_ptr.put_uint64(i * 8, 0)
+            elsif f.is_a?(Libxlsxwriter::Format)
+              fmts_ptr.put_uint64(i * 8, f.to_ptr.address)
+            else
+              return nil
+            end
+          else
+            fmts_ptr.put_uint64(i * 8, single_fmt_addr)
+          end
+        end
+
+        v = values[i]
+        if text_flags && text_flags[i] && !v.nil?
+          return nil unless v.instance_of?(String) || v.instance_of?(Integer) || v.instance_of?(Float) || v.instance_of?(Symbol) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
+          s = v.instance_of?(String) ? v : v.to_s
+          return nil if !s.valid_encoding? || (s.encoding != Encoding::UTF_8 && !s.ascii_only?) || s.include?("\0")
+          return nil if !s.ascii_only? && (s.include?("\uFFFE") || s.include?("\uFFFF"))
+          slen = s.bytesize
+          return nil if slen > 32_767 && s.length > 32_767
+          if slen == 0
+            types_ptr.put_uint8(i, 3)
+          else
+            if sb_pos + slen + 1 > @fr_sb_cap
+              sb, sb_addr = grow_fast_str_buf!(sb, sb_addr, sb_pos, slen, i, types_ptr, strs_ptr)
+            end
+            sb.put_bytes(sb_pos, s)
+            sb.put_uint8(sb_pos + slen, 0)
+            types_ptr.put_uint8(i, 2)
+            strs_ptr.put_uint64(i * 8, sb_addr + sb_pos)
+            slens_ptr.put_uint32(i * 4, slen)
+            sb_pos += slen + 1
+          end
+        elsif v.is_a?(Float)
+          return nil unless v.finite?
+          types_ptr.put_uint8(i, 1)
+          nums_ptr.put_float64(i * 8, v)
+        elsif v.is_a?(Integer)
+          fv = v.to_f
+          return nil unless fv.finite?
+          types_ptr.put_uint8(i, 1)
+          nums_ptr.put_float64(i * 8, fv)
+        elsif v.nil?
+          types_ptr.put_uint8(i, 3)
+        elsif v.is_a?(String)
+          return nil if !v.valid_encoding? || (v.encoding != Encoding::UTF_8 && !v.ascii_only?) || v.include?("\0")
+          return nil if !v.ascii_only? && (v.include?("\uFFFE") || v.include?("\uFFFF"))
+          slen = v.bytesize
+          return nil if slen > 32_767 && v.length > 32_767
+          if slen == 0
+            types_ptr.put_uint8(i, 3)
+          elsif v.start_with?("http://", "https://")
+            return nil if slen > MAX_FAST_URL_BYTES || !v.ascii_only?
+            # Any ASCII URL <= 693 bytes cannot exceed 2,079 chars even if every
+            # character percent-escapes (+2 bytes). Longer URLs with escapable chars
+            # delegate to write_value so Ruby/C hyperlink accounting stays exact.
+            return nil if slen > 693 && v.match?(/[ "<>\[\]`^{}%]/)
+            if sb_pos + slen + 1 > @fr_sb_cap
+              sb, sb_addr = grow_fast_str_buf!(sb, sb_addr, sb_pos, slen, i, types_ptr, strs_ptr)
+            end
+            sb.put_bytes(sb_pos, v)
+            sb.put_uint8(sb_pos + slen, 0)
+            types_ptr.put_uint8(i, (base_urls + row_urls >= MAX_WORKSHEET_URLS) ? 2 : 4)
+            strs_ptr.put_uint64(i * 8, sb_addr + sb_pos)
+            slens_ptr.put_uint32(i * 4, slen)
+            sb_pos += slen + 1
+            row_urls += 1
+          elsif v.start_with?("ftp://", "mailto:")
+            return nil
+          elsif (v.end_with?("%") && v.match?(PERCENT_REGEX)) || (v.include?(":") && v.match?(TIME_24H_REGEX))
+            return nil
+          else
+            if sb_pos + slen + 1 > @fr_sb_cap
+              sb, sb_addr = grow_fast_str_buf!(sb, sb_addr, sb_pos, slen, i, types_ptr, strs_ptr)
+            end
+            sb.put_bytes(sb_pos, v)
+            sb.put_uint8(sb_pos + slen, 0)
+            types_ptr.put_uint8(i, 2)
+            strs_ptr.put_uint64(i * 8, sb_addr + sb_pos)
+            slens_ptr.put_uint32(i * 4, slen)
+            sb_pos += slen + 1
+          end
+        else
+          return nil
+        end
+        i += 1
+      end
+
+      err = Libxlsxwriter.worksheet_write_row_fast(
+        self, row_number, n, types_ptr, nums_ptr, strs_ptr, slens_ptr,
+        has_fmts ? fmts_ptr : nil
+      )
+      if err == :no_error && row_urls > 0
+        c_urls = Libxlsxwriter.worksheet_get_hlink_count(self)
+        @url_counter = c_urls if c_urls > @url_counter
+      end
+      err
+    end
+
+    def grow_fast_str_buf!(sb, old_addr, sb_pos, need_len, filled_cols, types_ptr, strs_ptr)
+      @fr_sb_cap = [@fr_sb_cap * 2, sb_pos + need_len + 1024].max
+      new_sb = FFI::MemoryPointer.new(:char, @fr_sb_cap)
+      new_sb.put_bytes(0, sb.get_bytes(0, sb_pos)) if sb_pos > 0
+      @fr_sb = new_sb
+      new_addr = new_sb.address
+      delta = new_addr - old_addr
+      j = 0
+      while j < filled_cols
+        t = types_ptr.get_uint8(j)
+        if t == 2 || t == 4
+          strs_ptr.put_uint64(j * 8, strs_ptr.get_uint64(j * 8) + delta)
+        end
+        j += 1
+      end
+      [new_sb, new_addr]
+    end
+
+    public
 
     def auto_width?
       defined?(@auto_width) && @auto_width
@@ -461,15 +1040,29 @@ module FastExcel
       if workbook.constant_memory? && row_number < @last_row_number
         raise ArgumentError, "Can not write to saved row in constant_memory mode (attempted row: #{row_number}, last saved row: #{last_row_number})"
       end
+      return :error_worksheet_index_out_of_range if row_number < 0 || row_number >= 1_048_576
 
-      if value.is_a?(Numeric)
-        write_number(row_number, cell_number, value, format)
+      err = if value.is_a?(Numeric)
+        fv = value.to_f
+        if !fv.finite?
+          :error_parameter_validation
+        else
+          write_number(row_number, cell_number, fv, format)
+        end
+
+      elsif value.is_a?(String) && value.length > 32_767
+        :error_max_string_length_exceeded
 
       elsif value.is_a?(String) && value.match(/\A(\d|\.)*%\z/) # Percentages. e.g. "99%", "99.0003%", "99.00003%" but not "My percentage is 99.003%" or a multi-line note whose last line is "100%". \A and \z anchor the whole String; ^ and $ would match at any line boundary.
         value = value.delete_suffix( "%" )
         decimal_places = value.split( "." ).second&.size || 2 # Defaults to 2 decimal places if none are provided in the String.
         format ||= workbook.number_format("0." + ( "0" * decimal_places ) + "%")
-        write_number(row_number, cell_number, value.to_d / 100, format)
+        fv = (value.to_d / 100).to_f
+        if !fv.finite?
+          :error_parameter_validation
+        else
+          write_number(row_number, cell_number, fv, format)
+        end
 
       elsif defined?(Date) && value.is_a?(Date)
         format ||= workbook.number_format("yyyy-mm-dd")
@@ -491,37 +1084,62 @@ module FastExcel
         write_formula(row_number, cell_number, value.fml, format)
 
       elsif value.is_a?(FastExcel::URL)
-        if @url_counter >= 65_530
-          # Exceeded the maximum URLs in a worksheet: 65,530.
-          write_string(row_number, cell_number, value.to_s, format)
+        url_str = value.url.to_s
+        res = if url_str.length > 32_767
+          :error_max_string_length_exceeded
+        elsif effective_hlink_count >= MAX_WORKSHEET_URLS || url_str.length > MAX_FAST_URL_BYTES
+          # Exceeded the maximum URLs in a worksheet (65,530) or Excel's URL length limit (2,079).
+          write_string(row_number, cell_number, url_str, format)
         else
-          write_url(row_number, cell_number, value.url, format)
+          url_err = write_url(row_number, cell_number, url_str, format)
+          if url_err == :error_worksheet_max_url_length_exceeded
+            write_string(row_number, cell_number, url_str, format)
+          else
+            @url_counter += 1 if url_err == :no_error
+            url_err
+          end
         end
         add_text_width(value.url, format, cell_number) if auto_width?
-        @url_counter += 1
+        res
 
       elsif value.is_a?(String) && (value.start_with?("http://") || value.start_with?("https://") || value.start_with?("ftp://") || value.start_with?("mailto:")) # URLs passed in as a String without using FastExcel::URL.
-        if @url_counter >= 65_530
-          # Exceeded the maximum URLs in a worksheet: 65,530.
+        if value.length > 32_767
+          :error_max_string_length_exceeded
+        elsif effective_hlink_count >= MAX_WORKSHEET_URLS || value.length > MAX_FAST_URL_BYTES
+          # Exceeded the maximum URLs in a worksheet (65,530) or Excel's URL length limit (2,079).
           write_string(row_number, cell_number, value.to_s, format)
         else
-          write_url(row_number, cell_number, value, format)
+          url_err = write_url(row_number, cell_number, value, format)
+          if url_err == :error_worksheet_max_url_length_exceeded
+            write_string(row_number, cell_number, value.to_s, format)
+          else
+            @url_counter += 1 if url_err == :no_error
+            url_err
+          end
         end
-        @url_counter += 1
+
+      elsif value.is_a?(SnapshottedMoney)
+        format ||= workbook.number_format("$#,##0.00")
+        fv = value.amount
+        fv.finite? ? write_number(row_number, cell_number, fv, format) : :error_parameter_validation
 
       elsif defined?(Alchemist::NumericConversion) && value.is_a?(Alchemist::NumericConversion)
-        write_number(row_number, cell_number, value.value, format)
+        fv = value.value.to_f
+        fv.finite? ? write_number(row_number, cell_number, fv, format) : :error_parameter_validation
 
       elsif defined?(Money) && value.is_a?(Money)
         format ||= workbook.number_format("$#,##0.00")
-        write_number(row_number, cell_number, value.to_d, format)
+        fv = value.to_d.to_f
+        fv.finite? ? write_number(row_number, cell_number, fv, format) : :error_parameter_validation
 
       else
-        write_string(row_number, cell_number, value.to_s, format)
+        res = write_string(row_number, cell_number, value.to_s, format)
         add_text_width(value, format, cell_number) if auto_width?
+        res
       end
 
-      @last_row_number = row_number > @last_row_number ? row_number : @last_row_number
+      @last_row_number = row_number if err == :no_error && row_number > @last_row_number
+      err
     end
 
     def add_text_width(value, format, cell_number)
@@ -552,8 +1170,10 @@ module FastExcel
     end
 
     def append_row(values, formats = nil)
-      @last_row_number += 1
-      write_row(last_row_number, values, formats)
+      next_row = @last_row_number + 1
+      result = write_row(next_row, values, formats)
+      @last_row_number = next_row if next_row > @last_row_number
+      result
     end
 
     def <<(values)

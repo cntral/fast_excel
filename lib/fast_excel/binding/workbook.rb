@@ -278,6 +278,7 @@ module Libxlsxwriter
   # @return [Symbol from _enum_error_] 
   # @scope class
   attach_function :workbook_close, :workbook_close, [Workbook], :error
+  attach_function :workbook_set_compression_level, :workbook_set_compression_level, [Workbook, :int], :void
 
   # @method workbook_set_properties(workbook, properties)
   # @param [Workbook] workbook 
@@ -353,6 +354,7 @@ module Libxlsxwriter
   # @return [nil] 
   # @scope class
   attach_function :workbook_free, :lxw_workbook_free, [Workbook], :void
+  attach_function :workbook_free_raw, :lxw_workbook_free, [:pointer], :void
 
   # @method workbook_assemble_xml_file(workbook)
   # @param [Workbook] workbook 

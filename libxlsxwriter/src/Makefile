@@ -22,7 +22,7 @@ SOVERSION = $(shell sed -n -e 's/.*LXW_SOVERSION \"\(.*\)\"/\1/p' ../include/xls
 OBJS_DIR    = .
 INC_DIR     = ../include
 
-LIBS = -lz
+LIBS = -lz -lpthread
 
 ifdef USE_SYSTEM_MINIZIP
 LIBS   += -lminizip
@@ -83,6 +83,7 @@ endif
 
 # Flags passed to compiler.
 CFLAGS   += -g $(OPT_LEVEL) -Wall -Wextra -Wstrict-prototypes -pedantic -ansi
+fast_stream.o fast_stream.so : CFLAGS += -Wno-long-long
 
 # Ignore icc remarks about inlining limits.
 ifeq ($(CC),icc)
