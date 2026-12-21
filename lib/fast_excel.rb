@@ -513,6 +513,52 @@ module FastExcel
     TIME_24H_REGEX = /\A(?:[01]\d|2[0123]):(?:[012345]\d):(?:[012345]\d)\z/
     MAX_FAST_URL_BYTES = 2079
     MAX_WORKSHEET_URLS = 65_530
+    URL_ESCAPED_CHARACTERS = " \"<>[]`^{}".freeze  # A space and the rest, which lxw_escape_url_characters() writes as %XX, as it does a % that starts no escape.
+    UTF8_CONTINUATION_BYTES = "\x80-\xBF".b.freeze # In String#count's notation: the bytes lxw_utf8_strlen() does not count.
+
+    # Whether a URL is within Excel's 2,079 characters by each measure worksheet_write_url_opt() takes of it, so that C
+    # takes it as a link rather than refuse it with :error_worksheet_max_url_length_exceeded and print the URL to stderr,
+    # from C, where Ruby can not catch it. write_value writes a URL that does not fit as text, without handing it to C.
+    #
+    # C counts every byte but a UTF-8 continuation byte, which in UTF-8 is a character, and reads a String up to its
+    # first NUL byte, as here. It holds two lengths to the limit: the whole URL, and the part before its first "#" once
+    # escaped, where a space, each of "<>[]`^{} and each % not followed by two hex digits are three characters each. So
+    # a URL well under 2,079 characters can be too long: "https://example.test/" and 700 spaces.
+    #
+    # C reads "internal:" or "external:" anywhere in a URL as a link inside the workbook or to a file, and measures what
+    # follows the URL's first 9 bytes, before any "#": unescaped for an internal link, and escaped for an external one,
+    # with the "file:///" C puts in front of a path with a ":" or two slashes in a row, either way round, or less the
+    # "./" or ".\" it drops from the front of one with neither. Those are measured as C measures them, and held to 2,079
+    # characters in all as well, as write_value always held them, although C does not hold them to it.
+    def self.url_fits?(url, max_length = MAX_FAST_URL_BYTES)
+      bytes = url.to_s.b
+      return true if bytes.bytesize <= max_length / 3 # Fits even with every byte escaped, or 9 bytes fewer and a "file:///".
+
+      bytes = bytes.byteslice(0, bytes.index("\0")) if bytes.include?("\0") # Where C stops reading, as in a UTF-16 String.
+      return false if bytes.bytesize - bytes.count(UTF8_CONTINUATION_BYTES) > max_length
+
+      kind = if bytes.include?("external:") then :external
+             elsif bytes.include?("internal:") then :internal
+             else :url
+             end
+      target = (kind == :url ? bytes : bytes.byteslice(9..-1)).partition("#").first
+      length = target.bytesize - target.count(UTF8_CONTINUATION_BYTES)
+      unless kind == :internal
+        loose_percents = target.count("%")
+        loose_percents -= target.scan(/%[0-9A-Fa-f]{2}/).size if loose_percents > 0 # No %XX holds another %, so none overlap.
+        length += 2 * (target.count(URL_ESCAPED_CHARACTERS) + loose_percents)
+      end
+      if kind == :external
+        path = target.tr("/", "\\")
+        if path.include?(":") || path.include?("\\\\")
+          length += "file:///".length
+        elsif path.start_with?(".\\")
+          length -= 2
+        end
+      end
+
+      length <= max_length
+    end
 
     attr_accessor :workbook
     attr_reader :fast_rows_written
@@ -1087,8 +1133,8 @@ module FastExcel
         url_str = value.url.to_s
         res = if url_str.length > 32_767
           :error_max_string_length_exceeded
-        elsif effective_hlink_count >= MAX_WORKSHEET_URLS || url_str.length > MAX_FAST_URL_BYTES
-          # Exceeded the maximum URLs in a worksheet (65,530) or Excel's URL length limit (2,079).
+        elsif effective_hlink_count >= MAX_WORKSHEET_URLS || !WorksheetExt.url_fits?(url_str)
+          # Exceeded the maximum URLs in a worksheet (65,530) or Excel's URL length limit (2,079), measured as C measures it.
           write_string(row_number, cell_number, url_str, format)
         else
           url_err = write_url(row_number, cell_number, url_str, format)
@@ -1105,8 +1151,8 @@ module FastExcel
       elsif value.is_a?(String) && (value.start_with?("http://") || value.start_with?("https://") || value.start_with?("ftp://") || value.start_with?("mailto:")) # URLs passed in as a String without using FastExcel::URL.
         if value.length > 32_767
           :error_max_string_length_exceeded
-        elsif effective_hlink_count >= MAX_WORKSHEET_URLS || value.length > MAX_FAST_URL_BYTES
-          # Exceeded the maximum URLs in a worksheet (65,530) or Excel's URL length limit (2,079).
+        elsif effective_hlink_count >= MAX_WORKSHEET_URLS || !WorksheetExt.url_fits?(value)
+          # Exceeded the maximum URLs in a worksheet (65,530) or Excel's URL length limit (2,079), measured as C measures it.
           write_string(row_number, cell_number, value.to_s, format)
         else
           url_err = write_url(row_number, cell_number, value, format)
