@@ -346,6 +346,8 @@ typedef struct lxw_workbook {
 
     lxw_format *default_url_format;
 
+    int compression_level;
+
 } lxw_workbook;
 
 
@@ -649,6 +651,7 @@ lxw_chart *workbook_add_chart(lxw_workbook *workbook, uint8_t chart_type);
  *
  */
 lxw_error workbook_close(lxw_workbook *workbook);
+void workbook_set_compression_level(lxw_workbook *workbook, int level);
 
 /**
  * @brief Set the document properties such as Title, Author etc.

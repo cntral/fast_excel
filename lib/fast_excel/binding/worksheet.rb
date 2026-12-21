@@ -1019,6 +1019,19 @@ module Libxlsxwriter
   # @return [Symbol from _enum_error_] 
   # @scope class
   attach_function :worksheet_write_number, :worksheet_write_number, [Worksheet, :uint32, :ushort, :double, Format], :error
+  attach_function :worksheet_write_numbers, :worksheet_write_numbers, [Worksheet, :uint32, :ushort, :pointer, :uint32, Format], :error
+  attach_function :worksheet_write_row_fast, :worksheet_write_row_fast, [Worksheet, :uint32, :uint32, :pointer, :pointer, :pointer, :pointer, :pointer], :error
+  attach_function :worksheet_write_scaled_decimal_row, :worksheet_write_scaled_decimal_row, [
+    Worksheet, :uint32,
+    :uint32, :pointer, :pointer, :pointer, :pointer, :pointer,
+    :uint32, :int, :uint64, :int,
+    :uint32, :pointer, :pointer, :pointer,
+    :double, :double, :double, Format,
+    :uint32, :pointer, :pointer, :pointer, :pointer, :pointer
+  ], :error
+  attach_function :fast_stream_last_closed_tmpfile_bytes, :lxw_fast_stream_last_closed_tmpfile_bytes, [], :uint64
+  attach_function :fast_stream_reset_tmpfile_bytes, :lxw_fast_stream_reset_tmpfile_bytes, [], :void
+  attach_function :worksheet_get_hlink_count, :worksheet_get_hlink_count, [Worksheet], :uint32
 
   # @method worksheet_write_string(worksheet, row, col, string, format)
   # @param [Worksheet] worksheet 

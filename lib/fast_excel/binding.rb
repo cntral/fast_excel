@@ -12,10 +12,19 @@ module Libxlsxwriter
 
   ffi_lib(libs)
 
+  @attached_native_functions = {}
+
   def self.attach_function(name, *_)
-    begin; super; rescue FFI::NotFoundError => e
-      (class << self; self; end).class_eval { define_method(name) { |*_| raise e } }
-    end
+    res = super
+    @attached_native_functions[name.to_sym] = true
+    res
+  rescue FFI::NotFoundError => e
+    @attached_native_functions[name.to_sym] = false
+    (class << self; self; end).class_eval { define_method(name) { |*_| raise e } }
+  end
+
+  def self.native_function_attached?(name)
+    @attached_native_functions[name.to_sym] == true
   end
   
   def qmd_trace_elem(elem)
@@ -340,9 +349,10 @@ module Libxlsxwriter
     :error_max_string_length_exceeded, 21,
     :error_shared_string_index_not_found, 22,
     :error_worksheet_index_out_of_range, 23,
-    :error_worksheet_max_number_urls_exceeded, 24,
-    :error_image_dimensions, 25,
-    :max_errno, 26
+    :error_worksheet_max_url_length_exceeded, 24,
+    :error_worksheet_max_number_urls_exceeded, 25,
+    :error_image_dimensions, 26,
+    :max_errno, 27
   ]
 
   # = Fields:
