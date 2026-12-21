@@ -516,20 +516,25 @@ module FastExcel
     URL_ESCAPED_CHARACTERS = " \"<>[]`^{}".freeze  # A space and the rest, which lxw_escape_url_characters() writes as %XX, as it does a % that starts no escape.
     UTF8_CONTINUATION_BYTES = "\x80-\xBF".b.freeze # In String#count's notation: the bytes lxw_utf8_strlen() does not count.
 
-    # Whether a URL is within Excel's 2,079 characters by each measure worksheet_write_url_opt() takes of it, so that C
-    # takes it as a link rather than refuse it with :error_worksheet_max_url_length_exceeded and print the URL to stderr,
-    # from C, where Ruby can not catch it. write_value writes a URL that does not fit as text, without handing it to C.
+    # Whether worksheet_write_url_opt() takes a URL as a link, and the workbook gets that link whole. C refuses a URL
+    # longer than Excel's 2,079 characters with :error_worksheet_max_url_length_exceeded and prints it to stderr, from
+    # C, where Ruby can not catch it. And it writes each part of a link it takes into an XML attribute that holds 2,079
+    # bytes, cutting a longer one short, in the middle of a character if need be, which leaves the file's XML invalid.
+    # write_value writes a URL that does not fit as text, without handing it to C.
     #
     # C counts every byte but a UTF-8 continuation byte, which in UTF-8 is a character, and reads a String up to its
-    # first NUL byte, as here. It holds two lengths to the limit: the whole URL, and the part before its first "#" once
-    # escaped, where a space, each of "<>[]`^{} and each % not followed by two hex digits are three characters each. So
-    # a URL well under 2,079 characters can be too long: "https://example.test/" and 700 spaces.
+    # first NUL byte, as here. It holds two lengths to 2,079 characters: the whole URL, and the part before its first
+    # "#" once escaped, where a space, each of "<>[]`^{} and each % not followed by two hex digits become %XX. So a URL
+    # well under 2,079 characters can be too long: "https://example.test/" and 700 spaces. That escaped part is the
+    # link's target, and what follows the "#" its location, each written whole only at 2,079 bytes or fewer: so a URL
+    # of 2,079 characters that is not all ASCII can be too long as well.
     #
-    # C reads "internal:" or "external:" anywhere in a URL as a link inside the workbook or to a file, and measures what
-    # follows the URL's first 9 bytes, before any "#": unescaped for an internal link, and escaped for an external one,
-    # with the "file:///" C puts in front of a path with a ":" or two slashes in a row, either way round, or less the
-    # "./" or ".\" it drops from the front of one with neither. Those are measured as C measures them, and held to 2,079
-    # characters in all as well, as write_value always held them, although C does not hold them to it.
+    # C reads "internal:" or "external:" anywhere in a URL as a link inside the workbook or to a file, and takes the
+    # link from the URL's 10th byte on. An internal link's target is not escaped, and is written as its location; what
+    # follows its "#" is its display text. An external link's target is escaped, with the "file:///" C puts in front of
+    # a path with a ":" or two slashes in a row, either way round, or less the "./" or ".\" it drops from the front of
+    # one with neither. Those are measured as C measures them, and held to 2,079 characters in all as well, as
+    # write_value always held them, although C does not hold them to it.
     def self.url_fits?(url, max_length = MAX_FAST_URL_BYTES)
       bytes = url.to_s.b
       return true if bytes.bytesize <= max_length / 3 # Fits even with every byte escaped, or 9 bytes fewer and a "file:///".
@@ -541,8 +546,10 @@ module FastExcel
              elsif bytes.include?("internal:") then :internal
              else :url
              end
-      target = (kind == :url ? bytes : bytes.byteslice(9..-1)).partition("#").first
-      length = target.bytesize - target.count(UTF8_CONTINUATION_BYTES)
+      target, _, fragment = (kind == :url ? bytes : bytes.byteslice(9..-1)).partition("#")
+      return false if fragment.bytesize > max_length # Written as an XML attribute: a location, or an internal link's display text.
+
+      length = target.bytesize # In bytes, as it is written, which is never fewer than the characters C holds to the limit.
       unless kind == :internal
         loose_percents = target.count("%")
         loose_percents -= target.scan(/%[0-9A-Fa-f]{2}/).size if loose_percents > 0 # No %XX holds another %, so none overlap.

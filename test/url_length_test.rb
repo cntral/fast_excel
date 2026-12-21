@@ -1,4 +1,6 @@
 require_relative 'test_helper'
+require 'tmpdir'
+require 'zip'
 
 describe "FastExcel::WorksheetExt.url_fits?" do
 
@@ -41,11 +43,50 @@ describe "FastExcel::WorksheetExt.url_fits?" do
     assert_measured_as_c_measures(false, "https://example.test/" + "a" * 2_055 + "%4#") # The # ends what is escaped.
   end
 
-  it "should count characters, not bytes" do
-    assert_measured_as_c_measures(true,  "https://example.test/" + "é" * 2_058)
-    assert_measured_as_c_measures(false, "https://example.test/" + "é" * 2_059)
-    assert_measured_as_c_measures(true,  "https://example.test/" + "😀" * 2_058)
+  it "should count the whole URL in characters, not bytes" do
+    assert_measured_as_c_measures(true,  "https://example.test/" + "é" * 1_000 + "#" + "é" * 1_000 + "a" * 57) # 2,079 characters, 4,079 bytes.
+    assert_measured_as_c_measures(false, "https://example.test/" + "é" * 1_000 + "#" + "é" * 1_000 + "a" * 58)
     assert_measured_as_c_measures(true,  ("https://example.test/" + "é" * 2_058).encode("ISO-8859-1")) # One byte each.
+  end
+
+  # Whether the workbook gets the link whole: C takes the URL, and each attribute it writes for the link, cut to 2,079
+  # bytes if longer, reads back from the closed file as it went in. These URLs have nothing for C or XML to escape.
+  def assert_written_whole(expected, url)
+    assert_equal(expected, FastExcel::WorksheetExt.url_fits?(url), "url_fits? on #{url.bytesize} bytes")
+
+    internal = url.start_with?("internal:")
+    rest = internal ? url.byteslice(9..-1) : url
+    target, hash, fragment = rest.partition("#")
+    sent = internal ? [target, hash.empty? ? rest : fragment] : [target, hash.empty? ? nil : fragment]
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "link.xlsx")
+      workbook = FastExcel.open(path, constant_memory: false)
+      assert_equal(:no_error, workbook.add_worksheet("Sheet1").write_url(0, 0, url, nil)) # C takes each of these, whole or not.
+      workbook.close
+
+      Zip::File.open(path) do |zip|
+        link = zip.read("xl/worksheets/sheet1.xml").b[/<hyperlink [^>]*>/n]
+        location = link[/ location="([^"]*)"/n, 1]
+        written = if internal
+                    [location, link[/ display="([^"]*)"/n, 1]]
+                  else
+                    [zip.read("xl/worksheets/_rels/sheet1.xml.rels").b[/ Target="([^"]*)"/n, 1], location]
+                  end
+        assert_equal(expected, written == sent.map { |part| part&.b }, "written whole, #{written.map { |part| part&.bytesize }} of #{sent.map { |part| part&.bytesize }} bytes")
+      end
+    end
+  end
+
+  it "should hold what C writes of a link to 2,079 bytes, which a URL of fewer characters passes when it is not all ASCII" do
+    assert_written_whole(true,  "https://example.test/" + "é" * 1_029)         # 2,079 bytes.
+    assert_written_whole(false, "https://example.test/" + "é" * 1_030)         # 1,051 characters, 2,081 bytes: cut.
+    assert_written_whole(true,  "https://example.test/" + "😀" * 514 + "ab")   # 21 + 2,056 + 2.
+    assert_written_whole(false, "https://example.test/" + "😀" * 515)          # Cut inside a character, which leaves the XML invalid.
+    assert_written_whole(true,  "https://example.test/#" + "é" * 1_039 + "a")  # A location of 2,079 bytes.
+    assert_written_whole(false, "https://example.test/#" + "é" * 1_040)
+    assert_written_whole(true,  "internal:'Sheet1'!A1#" + "é" * 1_039 + "a")   # An internal link's display text.
+    assert_written_whole(false, "internal:'Sheet1'!A1#" + "é" * 1_040)
   end
 
   it "should measure internal and external links as C does" do
